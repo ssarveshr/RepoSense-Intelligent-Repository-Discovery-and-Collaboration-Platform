@@ -1,25 +1,41 @@
-const API_BASE_URL = 'http://localhost:8000';
+import { fetchFromApi, parseApiError } from '../config/apiBase.js';
 
 export const fetchTrending = async () => {
-  const response = await fetch(`${API_BASE_URL}/trending`);
-  if (!response.ok) throw new Error('Network response was not ok');
+  const response = await fetchFromApi('/trending');
+  if (!response.ok) throw new Error(await parseApiError(response));
   return response.json();
 };
 
 export const searchRepositories = async (query) => {
-  const response = await fetch(`${API_BASE_URL}/search?q=${encodeURIComponent(query)}`);
-  if (!response.ok) throw new Error('Network response was not ok');
+  const response = await fetchFromApi(`/search?q=${encodeURIComponent(query)}`);
+  if (!response.ok) throw new Error(await parseApiError(response));
   return response.json();
 };
 
 export const summarizeRepo = async (githubUrl) => {
-  const response = await fetch(`${API_BASE_URL}/summarize-github`, {
+  const response = await fetchFromApi('/summarize-github', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
     body: JSON.stringify({ github_url: githubUrl }),
   });
-  if (!response.ok) throw new Error('Network response was not ok');
+  if (!response.ok) throw new Error(await parseApiError(response));
+  return response.json();
+};
+
+export const fetchRepositoryDetails = async (repoId) => {
+  const response = await fetchFromApi(`/api/repositories/${encodeURIComponent(repoId)}`);
+  if (!response.ok) throw new Error(await parseApiError(response));
+  return response.json();
+};
+
+export const fetchRepositoryIssues = async (owner, repo, { state = 'open', sort = 'created', perPage = 15 } = {}) => {
+  const params = new URLSearchParams({
+    state,
+    sort,
+    per_page: String(perPage),
+  });
+  const response = await fetchFromApi(
+    `/api/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues?${params}`,
+  );
+  if (!response.ok) throw new Error(await parseApiError(response));
   return response.json();
 };

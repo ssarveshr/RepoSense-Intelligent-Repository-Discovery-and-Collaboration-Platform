@@ -14,7 +14,7 @@ const GitHubSummarizer = () => {
     'Fetching repository structure...',
     'Inspecting important source files...',
     'Extracting routes and configuration...',
-    'Qwen is analyzing the code...',
+    'AI model is analyzing the code...',
     'Building the final summary...'
   ];
 
@@ -77,12 +77,6 @@ const GitHubSummarizer = () => {
     }
   };
 
-  const examples = [
-    'https://github.com/facebook/react',
-    'https://github.com/microsoft/vscode',
-    'https://github.com/tensorflow/tensorflow'
-  ];
-
   const filteredFiles = summary?.project_file_analysis?.filter(item => {
     if (!fileFilter.trim()) return true;
     const q = fileFilter.toLowerCase();
@@ -137,22 +131,6 @@ const GitHubSummarizer = () => {
               {loading ? 'Analyzing...' : 'Summarize'}
             </button>
           </div>
-          
-          {/* Example URLs */}
-          <div className="mt-4">
-            <p className="text-xs text-gray-500 mb-2">Try these examples:</p>
-            <div className="flex flex-wrap gap-2">
-              {examples.map((example, idx) => (
-                <button
-                  key={idx}
-                  onClick={() => setGithubUrl(example)}
-                  className="text-xs px-3 py-1 bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 rounded-full text-gray-600 dark:text-gray-400 transition"
-                >
-                  {example.split('/').slice(-2).join('/')}
-                </button>
-              ))}
-            </div>
-          </div>
         </div>
 
         {/* Error Message */}
@@ -168,7 +146,7 @@ const GitHubSummarizer = () => {
             <div className="inline-block animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600 mb-4"></div>
             <p className="text-gray-600 dark:text-gray-400 font-semibold">{loadingStages[loadingStage]}</p>
             <p className="text-sm text-gray-500 mt-2">
-              Local Qwen analysis focuses on important code evidence for faster results.
+              Local AI analysis focuses on key code evidence for faster results.
             </p>
           </div>
         )}

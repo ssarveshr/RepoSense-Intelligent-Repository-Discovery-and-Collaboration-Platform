@@ -1,16 +1,13 @@
 import React, { useState } from 'react';
+import { fetchFromApi } from '../config/apiBase.js';
 
-const defaultPythonCode = `def process_user_data(users):\n    # Calculate summary statistics\n    total_age = 0\n    results = []\n    for u in users:\n        total_age += u['age']\n        results.append(f"User: {u['name']}, Age: {u['age']}")\n    \n    avg_age = total_age / len(users)\n    print(f"Processed {len(users)} users. Average age: {avg_age:.1f}")\n    return results\n\nsample_data = [\n    {"name": "Alice", "age": 28},\n    {"name": "Bob", "age": 34},\n    {"name": "Charlie", "age": 22}\n]\n\noutput = process_user_data(sample_data)\nprint("Results:", output)`;
-
-const defaultJSCode = `function calculateMetrics(items) {\n  let total = 0;\n  const processed = [];\n  \n  items.forEach(item => {\n    total += item.price * item.quantity;\n    processed.push({\n      id: item.id,\n      subtotal: item.price * item.quantity\n    });\n  });\n  \n  console.log("Total Order Value: $" + total.toFixed(2));\n  return { total, processed };\n}\n\nconst inventory = [\n  { id: "A1", price: 19.99, quantity: 3 },\n  { id: "B2", price: 49.50, quantity: 1 }\n];\n\nconst summary = calculateMetrics(inventory);\nconsole.log("Summary:", JSON.stringify(summary, null, 2));`;
-
-export default function AICodeAgent({ initialCode, initialLanguage = "python", initialRepoUrl = "" }) {
+export default function AICodeAgent({ initialCode = "", initialLanguage = "python", initialRepoUrl = "" }) {
   // Main view mode: "sandbox" | "repo_audit"
   const [viewMode, setViewMode] = useState(initialRepoUrl ? "repo_audit" : "sandbox");
 
   // Code Sandbox State
   const [language, setLanguage] = useState(initialLanguage);
-  const [code, setCode] = useState(initialCode || (initialLanguage === "javascript" ? defaultJSCode : defaultPythonCode));
+  const [code, setCode] = useState(initialCode);
   const [prompt, setPrompt] = useState("");
   const [isRunning, setIsRunning] = useState(false);
   const [isModifying, setIsModifying] = useState(false);
@@ -19,7 +16,7 @@ export default function AICodeAgent({ initialCode, initialLanguage = "python", i
   const [activeTab, setActiveTab] = useState("console"); // "console" | "diff" | "explanation"
 
   // Repository Bug Auditor State
-  const [repoUrl, setRepoUrl] = useState(initialRepoUrl || "https://github.com/ssarveshr/RepoSense-Intelligent-Repository-Discovery-and-Collaboration-Platform");
+  const [repoUrl, setRepoUrl] = useState(initialRepoUrl);
   const [isScanningRepo, setIsScanningRepo] = useState(false);
   const [repoBugsResult, setRepoBugsResult] = useState(null);
   const [bugFilter, setBugFilter] = useState("ALL"); // "ALL" | "HIGH" | "MEDIUM" | "Security Vulnerability"
@@ -27,18 +24,15 @@ export default function AICodeAgent({ initialCode, initialLanguage = "python", i
 
   const handleLanguageChange = (newLang) => {
     setLanguage(newLang);
-    if (!initialCode) {
-      setCode(newLang === "javascript" ? defaultJSCode : defaultPythonCode);
-    }
   };
 
   const runCode = async () => {
+    if (!code.trim()) return;
     setIsRunning(true);
     setRunResult(null);
     try {
-      const response = await fetch("http://localhost:8000/api/agent/run", {
+      const response = await fetchFromApi("/api/agent/run", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code, language })
       });
       const data = await response.json();
@@ -48,7 +42,7 @@ export default function AICodeAgent({ initialCode, initialLanguage = "python", i
       setRunResult({
         status: "error",
         stdout: "",
-        stderr: `Failed to connect to AI Agent backend: ${err.message}. Ensure backend is running on port 8000.`,
+        stderr: `Failed to connect to AI Agent backend: ${err.message}`,
         duration_ms: 0,
         exit_code: -1
       });
@@ -59,12 +53,12 @@ export default function AICodeAgent({ initialCode, initialLanguage = "python", i
   };
 
   const handleAIAction = async (actionType, customPrompt = "") => {
+    if (!code.trim()) return;
     setIsModifying(true);
     setAiResult(null);
     try {
-      const response = await fetch("http://localhost:8000/api/agent/modify", {
+      const response = await fetchFromApi("/api/agent/modify", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           code,
           prompt: customPrompt || prompt,
@@ -87,11 +81,11 @@ export default function AICodeAgent({ initialCode, initialLanguage = "python", i
   };
 
   const explainCode = async () => {
+    if (!code.trim()) return;
     setIsModifying(true);
     try {
-      const response = await fetch("http://localhost:8000/api/agent/explain", {
+      const response = await fetchFromApi("/api/agent/explain", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code, language })
       });
       const data = await response.json();
@@ -100,7 +94,7 @@ export default function AICodeAgent({ initialCode, initialLanguage = "python", i
         modified_code: code,
         explanation: data.overview || data.summary,
         complexity: typeof data.complexity === 'object'
-          ? `Time: ${data.complexity.time || 'O(1)'} | Space: ${data.complexity.space || 'O(1)'}`
+          ? `Time: ${data.complexity.time || '—'} | Space: ${data.complexity.space || '—'}`
           : data.complexity,
         logic_steps: data.logic_steps || [],
         suggestions: data.recommendations || []
@@ -127,9 +121,8 @@ export default function AICodeAgent({ initialCode, initialLanguage = "python", i
     setIsScanningRepo(true);
     setRepoBugsResult(null);
     try {
-      const response = await fetch("http://localhost:8000/api/agent/scan-repo", {
+      const response = await fetchFromApi("/api/agent/scan-repo", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ github_url: targetUrl })
       });
       const data = await response.json();
@@ -165,9 +158,8 @@ export default function AICodeAgent({ initialCode, initialLanguage = "python", i
     setActiveTab("console");
 
     try {
-      const response = await fetch("http://localhost:8000/api/agent/run", {
+      const response = await fetchFromApi("/api/agent/run", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code: bug.suggested_fix, language: bug.language || "python" })
       });
       const data = await response.json();
@@ -250,28 +242,12 @@ export default function AICodeAgent({ initialCode, initialLanguage = "python", i
       {/* MODE 1: REPOSITORY BUG AUDITOR */}
       {viewMode === "repo_audit" ? (
         <div className="space-y-6 animate-fade-in-up">
-          {/* Repo Input Bar & Quick Presets */}
+          {/* Repo Input Bar */}
           <div className="bg-gray-50 dark:bg-gray-800/40 p-6 rounded-3xl border border-gray-200 dark:border-gray-800 space-y-4">
             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
               <label className="text-xs font-bold uppercase tracking-wider text-gray-700 dark:text-gray-300 flex items-center gap-2">
-                <span>Select Repository to Audit for Bugs & Fixes</span>
+                <span>Select Repository to Audit for Bugs &amp; Fixes</span>
               </label>
-              <div className="flex flex-wrap gap-2 text-xs">
-                <span className="text-gray-400 font-bold self-center">Presets:</span>
-                {[
-                  { name: "Current RepoSense", url: "https://github.com/ssarveshr/RepoSense-Intelligent-Repository-Discovery-and-Collaboration-Platform" },
-                  { name: "facebook/react", url: "https://github.com/facebook/react" },
-                  { name: "fastapi/fastapi", url: "https://github.com/fastapi/fastapi" }
-                ].map((p, idx) => (
-                  <button
-                    key={idx}
-                    onClick={() => { setRepoUrl(p.url); scanRepoBugs(p.url); }}
-                    className="px-2.5 py-1 rounded-lg bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 font-medium hover:bg-blue-500 hover:text-white transition-all"
-                  >
-                    {p.name}
-                  </button>
-                ))}
-              </div>
             </div>
 
             <div className="flex gap-3">
@@ -461,7 +437,7 @@ export default function AICodeAgent({ initialCode, initialLanguage = "python", i
                   <option value="python">Python 3.x</option>
                   <option value="javascript">JavaScript (Node)</option>
                 </select>
-                <span className="text-gray-400">{code.split('\n').length} lines</span>
+                <span className="text-gray-400">{code ? code.split('\n').length : 0} lines</span>
               </div>
             </div>
 
@@ -480,7 +456,7 @@ export default function AICodeAgent({ initialCode, initialLanguage = "python", i
             <div className="flex justify-between items-center pt-1">
               <button
                 onClick={runCode}
-                disabled={isRunning}
+                disabled={isRunning || !code.trim()}
                 className="px-6 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white font-extrabold rounded-xl shadow-lg transition-all transform hover:scale-105 flex items-center space-x-2 disabled:opacity-50"
               >
                 {isRunning ? (
@@ -516,32 +492,32 @@ export default function AICodeAgent({ initialCode, initialLanguage = "python", i
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <button
                   onClick={() => handleAIAction("fix", "Fix runtime errors and add exception safety")}
-                  disabled={isModifying}
-                  className="p-2.5 bg-amber-500/10 hover:bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-500/30 rounded-xl font-bold text-xs transition-all flex items-center justify-center space-x-1.5"
+                  disabled={isModifying || !code.trim()}
+                  className="p-2.5 bg-amber-500/10 hover:bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-500/30 rounded-xl font-bold text-xs transition-all flex items-center justify-center space-x-1.5 disabled:opacity-50"
                 >
                   <span>⚡ Fix Bugs</span>
                 </button>
 
                 <button
                   onClick={() => handleAIAction("refactor", "Clean code structure and add comments")}
-                  disabled={isModifying}
-                  className="p-2.5 bg-blue-500/10 hover:bg-blue-500/20 text-blue-600 dark:text-blue-400 border border-blue-500/30 rounded-xl font-bold text-xs transition-all flex items-center justify-center space-x-1.5"
+                  disabled={isModifying || !code.trim()}
+                  className="p-2.5 bg-blue-500/10 hover:bg-blue-500/20 text-blue-600 dark:text-blue-400 border border-blue-500/30 rounded-xl font-bold text-xs transition-all flex items-center justify-center space-x-1.5 disabled:opacity-50"
                 >
                   <span>🎨 Refactor</span>
                 </button>
 
                 <button
-                  onClick={() => handleAIAction("optimize", "Optimize performance and O(1) memory")}
-                  disabled={isModifying}
-                  className="p-2.5 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 rounded-xl font-bold text-xs transition-all flex items-center justify-center space-x-1.5"
+                  onClick={() => handleAIAction("optimize", "Optimize performance and memory usage")}
+                  disabled={isModifying || !code.trim()}
+                  className="p-2.5 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 rounded-xl font-bold text-xs transition-all flex items-center justify-center space-x-1.5 disabled:opacity-50"
                 >
                   <span>🚀 Optimize</span>
                 </button>
 
                 <button
                   onClick={explainCode}
-                  disabled={isModifying}
-                  className="p-2.5 bg-purple-500/10 hover:bg-purple-500/20 text-purple-600 dark:text-purple-400 border border-purple-500/30 rounded-xl font-bold text-xs transition-all flex items-center justify-center space-x-1.5"
+                  disabled={isModifying || !code.trim()}
+                  className="p-2.5 bg-purple-500/10 hover:bg-purple-500/20 text-purple-600 dark:text-purple-400 border border-purple-500/30 rounded-xl font-bold text-xs transition-all flex items-center justify-center space-x-1.5 disabled:opacity-50"
                 >
                   <span>📝 Explain</span>
                 </button>
@@ -560,7 +536,7 @@ export default function AICodeAgent({ initialCode, initialLanguage = "python", i
                   />
                   <button
                     onClick={() => handleAIAction("custom", prompt)}
-                    disabled={isModifying || !prompt.trim()}
+                    disabled={isModifying || !prompt.trim() || !code.trim()}
                     className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs transition-all disabled:opacity-50"
                   >
                     {isModifying ? "AI Processing..." : "Modify"}
@@ -581,8 +557,8 @@ export default function AICodeAgent({ initialCode, initialLanguage = "python", i
                         setPrompt(preset.text);
                         handleAIAction("custom", preset.text);
                       }}
-                      disabled={isModifying}
-                      className="px-2.5 py-1 rounded-lg bg-gray-100 dark:bg-gray-800/80 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 text-[11px] font-semibold text-gray-600 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-400 border border-gray-200 dark:border-gray-700/60 transition-all"
+                      disabled={isModifying || !code.trim()}
+                      className="px-2.5 py-1 rounded-lg bg-gray-100 dark:bg-gray-800/80 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 text-[11px] font-semibold text-gray-600 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-400 border border-gray-200 dark:border-gray-700/60 transition-all disabled:opacity-50"
                     >
                       {preset.label}
                     </button>
@@ -744,7 +720,7 @@ export default function AICodeAgent({ initialCode, initialLanguage = "python", i
                   {aiResult?.complexity && (
                     <span className="text-xs px-3 py-1 rounded-full bg-purple-100 dark:bg-purple-900/40 text-purple-700 dark:text-purple-300 font-mono font-bold border border-purple-300 dark:border-purple-800/50">
                       {typeof aiResult.complexity === 'object'
-                        ? `Time: ${aiResult.complexity.time || 'O(1)'} | Space: ${aiResult.complexity.space || 'O(1)'}`
+                        ? `Time: ${aiResult.complexity.time || '—'} | Space: ${aiResult.complexity.space || '—'}`
                         : String(aiResult.complexity)}
                     </span>
                   )}

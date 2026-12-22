@@ -105,10 +105,18 @@ async def search_repositories(q: str = Query(..., min_length=1)):
             candidates.append({
                 "id": item['id'],
                 "name": item['name'],
+                "full_name": item.get('full_name', item['name']),
+                "owner": (item.get('owner') or {}).get('login', ''),
                 "description": item['description'] or "No description provided.",
                 "url": item['html_url'],
+                "clone_url": item.get('clone_url', f"{item['html_url']}.git"),
                 "stars": item['stargazers_count'],
-                "category": item.get('language', 'Universal')
+                "forks": item.get('forks_count', 0),
+                "open_issues_count": item.get('open_issues_count', 0),
+                "language": item.get('language'),
+                "topics": item.get('topics', []),
+                "license": (item.get('license') or {}).get('spdx_id') or (item.get('license') or {}).get('name'),
+                "category": item.get('language') or 'General',
             })
 
         # 3. AI Reranking
@@ -137,10 +145,18 @@ async def get_trending_repos():
             results.append({
                 "id": item['id'],
                 "name": item['name'],
+                "full_name": item.get('full_name', item['name']),
+                "owner": (item.get('owner') or {}).get('login', ''),
                 "description": item['description'],
                 "url": item['html_url'],
+                "clone_url": item.get('clone_url', f"{item['html_url']}.git"),
                 "stars": item['stargazers_count'],
-                "category": "Trending"
+                "forks": item.get('forks_count', 0),
+                "open_issues_count": item.get('open_issues_count', 0),
+                "language": item.get('language'),
+                "topics": item.get('topics', []),
+                "license": (item.get('license') or {}).get('spdx_id') or (item.get('license') or {}).get('name'),
+                "category": item.get('language') or "Trending"
             })
         return results
     except Exception as e:
@@ -150,6 +166,166 @@ async def get_trending_repos():
 async def get_by_category(category_name: str):
     """Fetches live results based on a category/topic."""
     return await search_repositories(category_name)
+
+
+def _parse_github_link_last_page(link_header: str | None) -> int | None:
+    if not link_header:
+        return None
+    for part in link_header.split(","):
+        if 'rel="last"' in part:
+            start = part.find("page=")
+            if start != -1:
+                num_str = part[start + 5:].split("&")[0].split(">")[0]
+                if num_str.isdigit():
+                    return int(num_str)
+    return None
+
+
+@app.get("/api/repositories/{repo_id}")
+async def get_repository_by_id(repo_id: int):
+    """Fetches live repository metadata from GitHub by numeric repository ID."""
+    headers = {"Accept": "application/vnd.github.v3+json"}
+    token = settings.github_token if hasattr(settings, "github_token") else None
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        resp = requests.get(
+            f"https://api.github.com/repositories/{repo_id}",
+            headers=headers,
+            timeout=15,
+        )
+        if resp.status_code == 404:
+            return {"status": "error", "message": "Repository not found on GitHub."}
+        if resp.status_code != 200:
+            return {"status": "error", "message": f"GitHub API error ({resp.status_code})."}
+        item = resp.json()
+        return {
+            "status": "success",
+            "repository": {
+                "id": item["id"],
+                "name": item["name"],
+                "full_name": item.get("full_name", item["name"]),
+                "owner": (item.get("owner") or {}).get("login", ""),
+                "description": item.get("description") or "",
+                "url": item.get("html_url", ""),
+                "clone_url": item.get("clone_url", f"{item.get('html_url', '')}.git"),
+                "stars": item.get("stargazers_count", 0),
+                "forks": item.get("forks_count", 0),
+                "open_issues_count": item.get("open_issues_count", 0),
+                "watchers": item.get("subscribers_count", item.get("watchers_count", 0)),
+                "language": item.get("language"),
+                "topics": item.get("topics", []),
+                "license": (item.get("license") or {}).get("spdx_id") or (item.get("license") or {}).get("name"),
+                "default_branch": item.get("default_branch", "main"),
+                "homepage": item.get("homepage") or "",
+                "updated_at": item.get("updated_at"),
+                "category": item.get("language") or "General",
+            },
+        }
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+
+@app.get("/api/repositories/{owner}/{repo}/issues")
+async def get_repository_issues(
+    owner: str,
+    repo: str,
+    state: str = Query("open"),
+    sort: str = Query("created"),
+    per_page: int = Query(15, ge=1, le=50),
+):
+    """Fetches live issues and community statistics from GitHub for a repository."""
+    if state not in {"open", "closed", "all"}:
+        state = "open"
+    if sort not in {"created", "updated", "comments"}:
+        sort = "created"
+
+    headers = {"Accept": "application/vnd.github.v3+json"}
+    token = settings.github_token if hasattr(settings, "github_token") else None
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    try:
+        issues_resp = requests.get(
+            f"https://api.github.com/repos/{owner}/{repo}/issues",
+            params={"state": state, "sort": sort, "direction": "desc", "per_page": per_page},
+            headers=headers,
+            timeout=15,
+        )
+        if issues_resp.status_code != 200:
+            return {"status": "error", "message": f"GitHub API error ({issues_resp.status_code}).", "issues": []}
+
+        raw_issues = issues_resp.json()
+        issues = [
+            {
+                "id": issue["id"],
+                "number": issue["number"],
+                "title": issue["title"],
+                "state": issue["state"],
+                "is_pr": "pull_request" in issue,
+                "author": (issue.get("user") or {}).get("login", ""),
+                "author_avatar": (issue.get("user") or {}).get("avatar_url", ""),
+                "comments": issue.get("comments", 0),
+                "labels": [label.get("name", "") for label in issue.get("labels", []) if label.get("name")],
+                "created_at": issue.get("created_at"),
+                "updated_at": issue.get("updated_at"),
+                "url": issue.get("html_url", ""),
+            }
+            for issue in raw_issues
+        ]
+
+        open_count = None
+        closed_count = None
+        contributors_count = None
+
+        try:
+            open_resp = requests.get(
+                f"https://api.github.com/search/issues",
+                params={"q": f"repo:{owner}/{repo} is:issue is:open", "per_page": 1},
+                headers=headers,
+                timeout=10,
+            )
+            if open_resp.status_code == 200:
+                open_count = open_resp.json().get("total_count")
+        except Exception:
+            pass
+
+        try:
+            closed_resp = requests.get(
+                f"https://api.github.com/search/issues",
+                params={"q": f"repo:{owner}/{repo} is:issue is:closed", "per_page": 1},
+                headers=headers,
+                timeout=10,
+            )
+            if closed_resp.status_code == 200:
+                closed_count = closed_resp.json().get("total_count")
+        except Exception:
+            pass
+
+        try:
+            contrib_resp = requests.get(
+                f"https://api.github.com/repos/{owner}/{repo}/contributors",
+                params={"per_page": 1, "anon": "true"},
+                headers=headers,
+                timeout=10,
+            )
+            if contrib_resp.status_code == 200:
+                last_page = _parse_github_link_last_page(contrib_resp.headers.get("Link"))
+                contributors_count = last_page if last_page is not None else len(contrib_resp.json())
+        except Exception:
+            pass
+
+        return {
+            "status": "success",
+            "issues": issues,
+            "stats": {
+                "contributors": contributors_count,
+                "open_issues": open_count,
+                "closed_issues": closed_count,
+            },
+        }
+    except Exception as e:
+        return {"status": "error", "message": str(e), "issues": []}
 
 # Request model for GitHub summarization
 class GitHubSummarizeRequest(BaseModel):

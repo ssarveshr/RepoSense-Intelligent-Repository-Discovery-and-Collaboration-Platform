@@ -29,8 +29,8 @@ export default function AIAgentStudio() {
             <div className="text-[10px] text-blue-200 uppercase font-bold">Timeout Limit</div>
           </div>
           <div className="bg-white/10 backdrop-blur-md border border-white/20 p-4 rounded-2xl text-center">
-            <div className="text-2xl font-black text-cyan-300">O(1)</div>
-            <div className="text-[10px] text-blue-200 uppercase font-bold">Smart Optimization</div>
+            <div className="text-2xl font-black text-cyan-300">PY / JS</div>
+            <div className="text-[10px] text-blue-200 uppercase font-bold">Sandbox Runtimes</div>
           </div>
         </div>
       </div>

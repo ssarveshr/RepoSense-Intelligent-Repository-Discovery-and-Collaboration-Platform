@@ -1057,7 +1057,7 @@ export default function CollaborationStudio() {
                   type="text"
                   value={topic}
                   onChange={(e) => setTopic(e.target.value)}
-                  placeholder={`e.g. Live Architecture Code Sync for ${repoName}`}
+                  placeholder={repoName ? `Meeting topic for ${repoName}` : 'Enter meeting topic'}
                   className="w-full px-4 py-3 rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white font-medium text-sm focus:ring-2 focus:ring-blue-500 outline-none"
                 />
               </div>
