@@ -263,6 +263,94 @@ class GitHubAnalyzer:
                 continue
                 
         return key_source_files
+
+    def fetch_code_files_for_audit(self, owner, repo, file_tree, branch='main', max_files=40):
+        """Fetch real executable source code files prioritized for bug & security auditing."""
+        code_extensions = (
+            '.py', '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs',
+            '.java', '.go', '.rs', '.php', '.rb', '.cs', '.c', '.cpp',
+        )
+        ignored_segments = (
+            'node_modules/', 'dist/', 'build/', 'vendor/', '.git/', '__pycache__/',
+            '.next/', 'coverage/', 'venv/', '.venv/', 'env/', 'migrations/',
+            'docs/', 'examples/', 'fixtures/', '__tests__/', 'test/', 'tests/',
+        )
+        ignored_suffixes = (
+            '.min.js', '.min.css', '.d.ts', '.map',
+            '.test.js', '.test.jsx', '.test.ts', '.test.tsx',
+            '.spec.js', '.spec.jsx', '.spec.ts', '.spec.tsx',
+            '_test.py', '_test.go',
+        )
+        priority_prefixes = (
+            'src/', 'app/', 'backend/src/', 'backend/', 'frontend/src/',
+            'server/', 'api/', 'lib/', 'services/', 'routes/', 'controllers/',
+            'models/', 'components/', 'pages/', 'utils/',
+        )
+
+        candidates = []
+        for item in file_tree:
+            if item.get('type') != 'blob':
+                continue
+            path = item.get('name', '')
+            path_lower = path.lower()
+            basename = path_lower.rsplit('/', 1)[-1]
+            size = item.get('size', 0) or 0
+
+            if size > 150000:
+                continue
+            if any(seg in path_lower for seg in ignored_segments):
+                continue
+            if any(path_lower.endswith(sfx) for sfx in ignored_suffixes):
+                continue
+            if basename.startswith('test_'):
+                continue
+            if not path_lower.endswith(code_extensions):
+                continue
+
+            # Prioritize application source code over root config/scripts
+            score = 0
+            if any(path_lower.startswith(prefix) for prefix in priority_prefixes):
+                score += 3
+            if path_lower.endswith(('.py', '.js', '.jsx', '.ts', '.tsx')):
+                score += 2
+            if any(name in basename for name in ('main', 'app', 'index', 'server', 'api', 'route', 'service', 'auth', 'db', 'util', 'config')):
+                score += 1
+            candidates.append((score, path))
+
+        candidates.sort(key=lambda pair: (-pair[0], pair[1]))
+        selected_paths = [path for _, path in candidates[:max_files]]
+
+        code_files = {}
+        fetch_headers = {"User-Agent": "RepoSense-Analyzer"}
+        if "Authorization" in self.headers:
+            fetch_headers["Authorization"] = self.headers["Authorization"]
+
+        for filepath in selected_paths:
+            try:
+                url = f"{self.raw_github_base}/{owner}/{repo}/{branch}/{filepath}"
+                response = requests.get(url, headers=fetch_headers, timeout=10)
+                if response.status_code == 200:
+                    code_files[filepath] = response.text[:25000]
+            except Exception:
+                continue
+
+        return code_files
+
+    def get_file_content(self, owner, repo, filepath, branch='main', max_chars=200000):
+        """Fetch raw content of a single file from a GitHub repository."""
+        safe_path = filepath.lstrip('/')
+        if '..' in safe_path.split('/'):
+            raise ValueError("Invalid file path.")
+        fetch_headers = {"User-Agent": "RepoSense-Analyzer"}
+        if "Authorization" in self.headers:
+            fetch_headers["Authorization"] = self.headers["Authorization"]
+        url = f"{self.raw_github_base}/{owner}/{repo}/{branch}/{safe_path}"
+        response = requests.get(url, headers=fetch_headers, timeout=15)
+        if response.status_code == 404:
+            raise ValueError(f"File not found: {safe_path}")
+        if response.status_code != 200:
+            raise ValueError(f"Failed to fetch file ({response.status_code}).")
+        return response.text[:max_chars]
     
     def _extract_tech_stack_from_configs(self, config_files, key_source_files=None):
         """Extract tech stack from configuration and source files"""

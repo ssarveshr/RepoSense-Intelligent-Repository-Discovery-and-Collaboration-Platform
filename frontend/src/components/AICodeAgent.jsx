@@ -1,80 +1,664 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchFromApi } from '../config/apiBase.js';
 
-export default function AICodeAgent({ initialCode = "", initialLanguage = "python", initialRepoUrl = "" }) {
-  // Main view mode: "sandbox" | "repo_audit"
-  const [viewMode, setViewMode] = useState(initialRepoUrl ? "repo_audit" : "sandbox");
+function buildFileTree(files) {
+  const root = { name: '', path: '', type: 'dir', children: {} };
+  for (const file of files) {
+    const parts = file.path.split('/');
+    let node = root;
+    parts.forEach((part, idx) => {
+      const isLast = idx === parts.length - 1;
+      const curPath = parts.slice(0, idx + 1).join('/');
+      if (!node.children[part]) {
+        node.children[part] = isLast
+          ? { name: part, path: file.path, type: 'file', language: file.language, size: file.size }
+          : { name: part, path: curPath, type: 'dir', children: {} };
+      }
+      node = node.children[part];
+    });
+  }
 
-  // Code Sandbox State
-  const [language, setLanguage] = useState(initialLanguage);
-  const [code, setCode] = useState(initialCode);
-  const [prompt, setPrompt] = useState("");
+  function toSortedArray(dirNode) {
+    return Object.values(dirNode.children)
+      .sort((a, b) => {
+        if (a.type !== b.type) return a.type === 'dir' ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      })
+      .map((child) => (child.type === 'dir' ? { ...child, items: toSortedArray(child) } : child));
+  }
+
+  return toSortedArray(root);
+}
+
+function getLangDot(lang) {
+  switch (lang) {
+    case 'python': return 'bg-sky-400';
+    case 'javascript': return 'bg-amber-400';
+    case 'typescript': return 'bg-blue-400';
+    case 'json': return 'bg-lime-400';
+    case 'html': return 'bg-orange-400';
+    case 'css': return 'bg-pink-400';
+    case 'markdown': return 'bg-slate-400';
+    default: return 'bg-zinc-500';
+  }
+}
+
+function FileTreeNode({ node, depth, expandedDirs, onToggleDir, activePath, onSelectFile, bugCountsByFile }) {
+  if (node.type === 'dir') {
+    const isExpanded = expandedDirs.has(node.path);
+    return (
+      <div>
+        <button
+          type="button"
+          onClick={() => onToggleDir(node.path)}
+          style={{ paddingLeft: `${depth * 12 + 8}px` }}
+          className="w-full flex items-center gap-1.5 py-1 pr-2 text-left text-xs text-zinc-300 hover:bg-zinc-800/80 rounded transition-colors"
+        >
+          <span className="text-[10px] text-zinc-500 w-3 shrink-0">{isExpanded ? '▾' : '▸'}</span>
+          <svg className="w-3.5 h-3.5 text-zinc-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" />
+          </svg>
+          <span className="truncate font-medium">{node.name}</span>
+        </button>
+        {isExpanded && node.items.map((child) => (
+          <FileTreeNode
+            key={child.path}
+            node={child}
+            depth={depth + 1}
+            expandedDirs={expandedDirs}
+            onToggleDir={onToggleDir}
+            activePath={activePath}
+            onSelectFile={onSelectFile}
+            bugCountsByFile={bugCountsByFile}
+          />
+        ))}
+      </div>
+    );
+  }
+
+  const bugCount = bugCountsByFile[node.path] || 0;
+  const isActive = activePath === node.path;
+
+  return (
+    <button
+      type="button"
+      onClick={() => onSelectFile(node.path)}
+      style={{ paddingLeft: `${depth * 12 + 22}px` }}
+      className={`w-full flex items-center justify-between gap-2 py-1 pr-2 text-left text-xs rounded transition-colors ${
+        isActive
+          ? 'bg-indigo-500/20 text-indigo-200 border-l-2 border-indigo-400'
+          : 'text-zinc-400 hover:bg-zinc-800/70 hover:text-zinc-200'
+      }`}
+    >
+      <span className="flex items-center gap-1.5 min-w-0">
+        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${getLangDot(node.language)}`} />
+        <span className="truncate font-mono text-[11px]">{node.name}</span>
+      </span>
+      {bugCount > 0 && (
+        <span className="px-1.5 py-0.2 rounded-full bg-red-500/20 text-red-300 text-[10px] font-bold shrink-0">
+          {bugCount}
+        </span>
+      )}
+    </button>
+  );
+}
+
+const SCRATCH_ID = '__scratch__';
+
+export default function AICodeAgent({ initialCode = '', initialLanguage = 'python', initialRepoUrl = '' }) {
+  // Repo Explorer State
+  const [repoUrl, setRepoUrl] = useState(initialRepoUrl);
+  const [repoMeta, setRepoMeta] = useState(null);
+  const [repoFiles, setRepoFiles] = useState([]);
+  const [fileFilter, setFileFilter] = useState('');
+  const [expandedDirs, setExpandedDirs] = useState(new Set(['src', 'backend', 'frontend', 'app', 'lib']));
+  const [loadingTree, setLoadingTree] = useState(false);
+  const [loadingFile, setLoadingFile] = useState('');
+  const [explorerError, setExplorerError] = useState('');
+
+  // Open Editor Tabs
+  const [tabs, setTabs] = useState([
+    {
+      id: SCRATCH_ID,
+      name: initialLanguage === 'javascript' ? 'scratch.js' : 'scratch.py',
+      path: SCRATCH_ID,
+      language: initialLanguage,
+      content: initialCode,
+      fromRepo: false,
+    },
+  ]);
+  const [activeTabId, setActiveTabId] = useState(SCRATCH_ID);
+  const [highlightLine, setHighlightLine] = useState(null);
+
+  // Bottom Panel State
+  const [bottomTab, setBottomTab] = useState('problems'); // 'problems' | 'terminal' | 'diff'
+  const [bottomOpen, setBottomOpen] = useState(true);
+  const [problemFilter, setProblemFilter] = useState('ALL');
+  const [problemScope, setProblemScope] = useState('all'); // 'all' | 'file'
+
+  // Audit & Execution State
+  const [isScanningRepo, setIsScanningRepo] = useState(false);
+  const [isAuditingFile, setIsAuditingFile] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
   const [isModifying, setIsModifying] = useState(false);
   const [runResult, setRunResult] = useState(null);
+  const [repoAuditResult, setRepoAuditResult] = useState(null);
+  const [fileAuditResult, setFileAuditResult] = useState(null);
   const [aiResult, setAiResult] = useState(null);
-  const [activeTab, setActiveTab] = useState("console"); // "console" | "diff" | "explanation"
+  const [lastEngine, setLastEngine] = useState('');
 
-  // Repository Bug Auditor State
-  const [repoUrl, setRepoUrl] = useState(initialRepoUrl);
-  const [isScanningRepo, setIsScanningRepo] = useState(false);
-  const [repoBugsResult, setRepoBugsResult] = useState(null);
-  const [bugFilter, setBugFilter] = useState("ALL"); // "ALL" | "HIGH" | "MEDIUM" | "Security Vulnerability"
-  const [expandedBugId, setExpandedBugId] = useState(null);
+  // Right Agent Panel State
+  const [prompt, setPrompt] = useState('');
+  const [agentMessages, setAgentMessages] = useState([]);
 
-  const handleLanguageChange = (newLang) => {
-    setLanguage(newLang);
+  // Interactive Terminal State
+  const [sessionId, setSessionId] = useState('default');
+  const [terminalCwd, setTerminalCwd] = useState('');
+  const [terminalInput, setTerminalInput] = useState('');
+  const [terminalHistory, setTerminalHistory] = useState([]); // { id, command, cwd, stdout, stderr, exit_code, duration_ms, kind }
+  const [cmdHistory, setCmdHistory] = useState([]);
+  const [cmdHistoryIdx, setCmdHistoryIdx] = useState(-1);
+  const [isRunningCmd, setIsRunningCmd] = useState(false);
+  const [syncStatus, setSyncStatus] = useState('');
+
+  const textareaRef = useRef(null);
+  const gutterRef = useRef(null);
+  const terminalEndRef = useRef(null);
+  const terminalInputRef = useRef(null);
+
+  const activeTab = useMemo(
+    () => tabs.find((t) => t.id === activeTabId) || tabs[0],
+    [tabs, activeTabId],
+  );
+  const code = activeTab?.content ?? '';
+  const language = activeTab?.language ?? 'python';
+  const runnableLang = language === 'typescript' ? 'javascript' : language;
+
+  const lineCount = useMemo(() => (code ? code.split('\n').length : 1), [code]);
+  const linesArray = useMemo(() => Array.from({ length: Math.max(lineCount, 1) }, (_, i) => i + 1), [lineCount]);
+
+  // Combined problems from repo audit + current file audit
+  const allProblems = useMemo(() => {
+    const map = new Map();
+    for (const b of repoAuditResult?.bugs || []) {
+      map.set(`${b.file}:${b.line_number}:${b.title}`, b);
+    }
+    for (const b of fileAuditResult?.bugs || []) {
+      map.set(`${b.file}:${b.line_number}:${b.title}`, b);
+    }
+    return Array.from(map.values());
+  }, [repoAuditResult, fileAuditResult]);
+
+  const bugCountsByFile = useMemo(() => {
+    const counts = {};
+    for (const b of allProblems) {
+      if (b.file) counts[b.file] = (counts[b.file] || 0) + 1;
+    }
+    return counts;
+  }, [allProblems]);
+
+  const filteredProblems = useMemo(() => {
+    return allProblems.filter((b) => {
+      if (problemScope === 'file' && activeTab?.fromRepo && b.file !== activeTab.path) return false;
+      if (problemScope === 'file' && !activeTab?.fromRepo && b.file !== activeTab?.name) return false;
+      if (problemFilter === 'ALL') return true;
+      if (problemFilter === 'SYNTAX') return b.category === 'Syntax Error';
+      if (problemFilter === 'LOGIC') return b.category === 'Logic Bug';
+      if (problemFilter === 'SECURITY') return b.category === 'Security Vulnerability';
+      if (problemFilter === 'HIGH') return b.severity === 'HIGH';
+      return true;
+    });
+  }, [allProblems, problemFilter, problemScope, activeTab]);
+
+  const filteredTreeFiles = useMemo(() => {
+    if (!fileFilter.trim()) return repoFiles;
+    const q = fileFilter.toLowerCase();
+    return repoFiles.filter((f) => f.path.toLowerCase().includes(q));
+  }, [repoFiles, fileFilter]);
+
+  const treeNodes = useMemo(() => buildFileTree(filteredTreeFiles), [filteredTreeFiles]);
+
+  const pushMessage = (role, text, extra = {}) => {
+    setAgentMessages((prev) => [...prev, { id: Date.now() + Math.random(), role, text, ...extra }]);
   };
 
-  const runCode = async () => {
+  // Auto-load repo if navigated with initialRepoUrl
+  useEffect(() => {
+    if (initialRepoUrl?.trim()) {
+      loadRepo(initialRepoUrl.trim());
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (bottomTab === 'terminal' && bottomOpen) {
+      terminalEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [terminalHistory, bottomTab, bottomOpen]);
+
+  const activeFilePath = activeTab?.fromRepo ? activeTab.path : activeTab?.name || 'scratch.py';
+
+  const syncFileToWorkspace = async (path = activeFilePath, content = code, sid = sessionId) => {
+    try {
+      const res = await fetchFromApi('/api/agent/workspace/write', {
+        method: 'POST',
+        body: JSON.stringify({ session_id: sid, path, content }),
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data.status === 'success') {
+        if (!terminalCwd && data.workspace) setTerminalCwd(data.workspace);
+        setSyncStatus(`Synced ${path.split('/').pop()}`);
+        setTimeout(() => setSyncStatus(''), 2000);
+        return data;
+      }
+    } catch {
+      // silent best-effort sync
+    }
+    return null;
+  };
+
+  const execTerminalCommand = async (rawCmd = terminalInput) => {
+    const cmd = rawCmd.trim();
+    if (!cmd) return;
+    setTerminalInput('');
+    setCmdHistory((prev) => [cmd, ...prev.filter((c) => c !== cmd)].slice(0, 50));
+    setCmdHistoryIdx(-1);
+
+    if (cmd.toLowerCase() === 'clear' || cmd.toLowerCase() === 'cls') {
+      setTerminalHistory([]);
+      return;
+    }
+
+    setBottomOpen(true);
+    setBottomTab('terminal');
+    setIsRunningCmd(true);
+    try {
+      const res = await fetchFromApi('/api/agent/terminal/exec', {
+        method: 'POST',
+        body: JSON.stringify({
+          session_id: sessionId,
+          command: cmd,
+          cwd: terminalCwd || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (data.cwd) setTerminalCwd(data.cwd);
+      setTerminalHistory((prev) => [
+        ...prev,
+        {
+          id: Date.now() + Math.random(),
+          command: cmd,
+          cwd: terminalCwd || data.cwd || '',
+          stdout: data.stdout || '',
+          stderr: data.stderr || '',
+          exit_code: data.exit_code ?? -1,
+          duration_ms: data.duration_ms ?? 0,
+        },
+      ]);
+    } catch (err) {
+      setTerminalHistory((prev) => [
+        ...prev,
+        {
+          id: Date.now() + Math.random(),
+          command: cmd,
+          cwd: terminalCwd,
+          stdout: '',
+          stderr: `Terminal error: ${err.message}`,
+          exit_code: -1,
+          duration_ms: 0,
+        },
+      ]);
+    } finally {
+      setIsRunningCmd(false);
+    }
+  };
+
+  const handleTerminalKeyDown = (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      execTerminalCommand(terminalInput);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (cmdHistory.length === 0) return;
+      const nextIdx = Math.min(cmdHistoryIdx + 1, cmdHistory.length - 1);
+      setCmdHistoryIdx(nextIdx);
+      setTerminalInput(cmdHistory[nextIdx]);
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (cmdHistoryIdx <= 0) {
+        setCmdHistoryIdx(-1);
+        setTerminalInput('');
+        return;
+      }
+      const nextIdx = cmdHistoryIdx - 1;
+      setCmdHistoryIdx(nextIdx);
+      setTerminalInput(cmdHistory[nextIdx]);
+    }
+  };
+
+  const updateActiveCode = (newContent) => {
+    setTabs((prev) => prev.map((t) => (t.id === activeTab.id ? { ...t, content: newContent } : t)));
+    setHighlightLine(null);
+  };
+
+  const updateActiveLanguage = (newLang) => {
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === activeTab.id
+          ? {
+              ...t,
+              language: newLang,
+              name: t.id === SCRATCH_ID ? (newLang === 'javascript' ? 'scratch.js' : 'scratch.py') : t.name,
+            }
+          : t,
+      ),
+    );
+  };
+
+  const handleClear = () => {
+    updateActiveCode('');
+    setRunResult(null);
+    setAiResult(null);
+    setFileAuditResult(null);
+    setHighlightLine(null);
+  };
+
+  const handleToggleDir = (dirPath) => {
+    setExpandedDirs((prev) => {
+      const next = new Set(prev);
+      if (next.has(dirPath)) next.delete(dirPath);
+      else next.add(dirPath);
+      return next;
+    });
+  };
+
+  const loadRepo = async (targetUrl = repoUrl) => {
+    const cleaned = targetUrl.trim();
+    if (!cleaned) return;
+    setLoadingTree(true);
+    setExplorerError('');
+    setRepoFiles([]);
+    setRepoMeta(null);
+    setRepoAuditResult(null);
+    try {
+      const res = await fetchFromApi('/api/agent/repo-tree', {
+        method: 'POST',
+        body: JSON.stringify({ github_url: cleaned }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (data.status === 'error') {
+        setExplorerError(data.message || 'Failed to load repository.');
+        return;
+      }
+      setRepoMeta(data);
+      setRepoFiles(Array.isArray(data.files) ? data.files : []);
+      const nextSid = (data.repo_name || 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
+      setSessionId(nextSid);
+      setTerminalCwd('');
+      // Expand top-level directories automatically
+      const topDirs = new Set();
+      for (const f of data.files || []) {
+        const first = f.path.split('/')[0];
+        if (f.path.includes('/')) topDirs.add(first);
+      }
+      setExpandedDirs(topDirs);
+      pushMessage('agent', `Loaded ${data.repo_name} (${data.files?.length || 0} files, branch ${data.default_branch}). Select a file in the Explorer or run Audit Repo.`);
+    } catch (err) {
+      setExplorerError(err.message || 'Unable to connect to backend.');
+    } finally {
+      setLoadingTree(false);
+    }
+  };
+
+  const openRepoFile = async (filepath, jumpToLine = null) => {
+    const existing = tabs.find((t) => t.id === filepath);
+    if (existing) {
+      setActiveTabId(existing.id);
+      if (jumpToLine) setHighlightLine(jumpToLine);
+      return;
+    }
+
+    if (!repoUrl.trim()) return;
+    setLoadingFile(filepath);
+    setExplorerError('');
+    try {
+      const res = await fetchFromApi('/api/agent/repo-file', {
+        method: 'POST',
+        body: JSON.stringify({
+          github_url: repoUrl.trim(),
+          path: filepath,
+          branch: repoMeta?.default_branch,
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (data.status === 'error') {
+        setExplorerError(data.message || 'Failed to fetch file.');
+        return;
+      }
+      const newTab = {
+        id: filepath,
+        name: filepath.split('/').pop(),
+        path: filepath,
+        language: data.language || 'text',
+        content: data.content || '',
+        fromRepo: true,
+      };
+      setTabs((prev) => [...prev, newTab]);
+      setActiveTabId(filepath);
+      if (jumpToLine) setHighlightLine(jumpToLine);
+      syncFileToWorkspace(filepath, newTab.content);
+    } catch (err) {
+      setExplorerError(err.message || 'Failed to load file.');
+    } finally {
+      setLoadingFile('');
+    }
+  };
+
+  const closeTab = (tabId, e) => {
+    e.stopPropagation();
+    if (tabs.length <= 1) return;
+    const nextTabs = tabs.filter((t) => t.id !== tabId);
+    setTabs(nextTabs);
+    if (activeTabId === tabId) {
+      setActiveTabId(nextTabs[nextTabs.length - 1].id);
+    }
+  };
+
+  const scrollToLine = (lineNo) => {
+    setHighlightLine(lineNo);
+    const el = textareaRef.current;
+    if (el) {
+      const lineHeight = 20;
+      el.scrollTop = Math.max(0, (lineNo - 4) * lineHeight);
+      el.focus();
+    }
+  };
+
+  const handleJumpToProblem = async (bug) => {
+    if (bug.file && repoFiles.some((f) => f.path === bug.file)) {
+      await openRepoFile(bug.file, bug.line_number);
+      setTimeout(() => scrollToLine(bug.line_number), 100);
+    } else {
+      scrollToLine(bug.line_number);
+    }
+  };
+
+  const scanRepoBugs = async () => {
+    const cleaned = repoUrl.trim();
+    if (!cleaned) return;
+    if (!repoMeta) {
+      await loadRepo(cleaned);
+    }
+    setIsScanningRepo(true);
+    setBottomOpen(true);
+    setBottomTab('problems');
+    setProblemScope('all');
+    try {
+      const res = await fetchFromApi('/api/agent/scan-repo', {
+        method: 'POST',
+        body: JSON.stringify({ github_url: cleaned }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      setRepoAuditResult(data);
+      setLastEngine('ast+static');
+      if (data.status === 'error') {
+        pushMessage('agent', `Repo audit error: ${data.message}`);
+      } else {
+        const synCount = data.category_counts?.['Syntax Error'] || 0;
+        const logicCount = data.category_counts?.['Logic Bug'] || 0;
+        pushMessage(
+          'agent',
+          `Audited ${data.files_scanned_count} files in ${data.repo_name} — found ${data.total_bugs} issue(s) (${synCount} syntax, ${logicCount} logic, ${data.high_count} high). Click any item in Problems to jump to the line.`,
+        );
+      }
+    } catch (err) {
+      pushMessage('agent', `Audit failed: ${err.message}`);
+    } finally {
+      setIsScanningRepo(false);
+    }
+  };
+
+  const auditCurrentFile = async () => {
     if (!code.trim()) return;
+    setIsAuditingFile(true);
+    setBottomOpen(true);
+    setBottomTab('problems');
+    setProblemScope('file');
+    pushMessage('user', `Audit ${activeTab.name} for syntax & logic bugs`);
+    try {
+      const res = await fetchFromApi('/api/agent/audit-file', {
+        method: 'POST',
+        body: JSON.stringify({
+          code,
+          filename: activeTab.fromRepo ? activeTab.path : activeTab.name,
+          language,
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      setFileAuditResult(data);
+      if (data.engine) setLastEngine(data.engine);
+      if (data.status === 'error') {
+        pushMessage('agent', data.message);
+      } else if (data.total_bugs === 0) {
+        pushMessage('agent', `No syntax, logic, or security issues detected in ${activeTab.name} (engine: ${data.engine}).`);
+      } else {
+        pushMessage(
+          'agent',
+          `Found ${data.total_bugs} issue(s) in ${activeTab.name} (engine: ${data.engine}).`,
+          { bugs: data.bugs },
+        );
+      }
+    } catch (err) {
+      pushMessage('agent', `File audit failed: ${err.message}`);
+    } finally {
+      setIsAuditingFile(false);
+    }
+  };
+
+  const runCode = async (overrideCode = null, overrideLang = null) => {
+    const execCode = overrideCode ?? code;
+    const execLang = overrideLang ?? runnableLang;
+    if (!execCode.trim()) return;
     setIsRunning(true);
     setRunResult(null);
+    setBottomOpen(true);
+    setBottomTab('terminal');
+    // Save active file to workspace so terminal & imports stay in sync
+    await syncFileToWorkspace(activeFilePath, execCode);
+    const displayCmd = execLang === 'python'
+      ? `python "${activeFilePath}"`
+      : execLang === 'javascript'
+        ? `node "${activeFilePath}"`
+        : `run "${activeFilePath}"`;
     try {
-      const response = await fetchFromApi("/api/agent/run", {
-        method: "POST",
-        body: JSON.stringify({ code, language })
+      const res = await fetchFromApi('/api/agent/run', {
+        method: 'POST',
+        body: JSON.stringify({ code: execCode, language: execLang }),
       });
-      const data = await response.json();
+      const data = await res.json();
       setRunResult(data);
-      setActiveTab("console");
+      setTerminalHistory((prev) => [
+        ...prev,
+        {
+          id: Date.now() + Math.random(),
+          command: displayCmd,
+          cwd: terminalCwd,
+          stdout: data.stdout || '',
+          stderr: data.stderr || '',
+          exit_code: data.exit_code ?? -1,
+          duration_ms: data.duration_ms ?? 0,
+        },
+      ]);
     } catch (err) {
-      setRunResult({
-        status: "error",
-        stdout: "",
-        stderr: `Failed to connect to AI Agent backend: ${err.message}`,
-        duration_ms: 0,
-        exit_code: -1
-      });
-      setActiveTab("console");
+      const errObj = { status: 'error', stdout: '', stderr: err.message, duration_ms: 0, exit_code: -1 };
+      setRunResult(errObj);
+      setTerminalHistory((prev) => [
+        ...prev,
+        {
+          id: Date.now() + Math.random(),
+          command: displayCmd,
+          cwd: terminalCwd,
+          stdout: '',
+          stderr: err.message,
+          exit_code: -1,
+          duration_ms: 0,
+        },
+      ]);
     } finally {
       setIsRunning(false);
     }
   };
 
-  const handleAIAction = async (actionType, customPrompt = "") => {
+  const handleAIAction = async (actionType, customPrompt = '') => {
+    const textPrompt = (customPrompt || prompt).trim();
     if (!code.trim()) return;
     setIsModifying(true);
     setAiResult(null);
+    pushMessage('user', textPrompt || `${actionType} ${activeTab.name}`);
+    if (!customPrompt) setPrompt('');
     try {
-      const response = await fetchFromApi("/api/agent/modify", {
-        method: "POST",
+      const res = await fetchFromApi('/api/agent/modify', {
+        method: 'POST',
         body: JSON.stringify({
           code,
-          prompt: customPrompt || prompt,
+          prompt: textPrompt,
           action: actionType,
-          language
-        })
+          language,
+          filename: activeFilePath,
+        }),
       });
-      const data = await response.json();
+      const data = await res.json();
       setAiResult(data);
-      setActiveTab("diff");
-    } catch (err) {
-      setAiResult({
-        status: "error",
-        explanation: `Failed to trigger AI modification: ${err.message}`,
-        suggestions: []
+      if (data.engine) setLastEngine(data.engine);
+      if (Array.isArray(data.bugs)) {
+        setFileAuditResult({
+          status: 'success',
+          filename: activeFilePath,
+          language,
+          engine: data.engine,
+          total_bugs: data.bugs.length,
+          bugs: data.bugs,
+        });
+      }
+      setBottomOpen(true);
+      setBottomTab('diff');
+      const bugSummary =
+        typeof data.bugs_before_count === 'number' && typeof data.bugs_after_count === 'number'
+          ? `\nBug check (${activeTab.name}): ${data.bugs_before_count} → ${data.bugs_after_count} issue(s).`
+          : '';
+      pushMessage('agent', `${data.explanation || 'Prepared code changes.'}${bugSummary}`, {
+        diff: data.diff,
+        modifiedCode: data.modified_code,
+        suggestions: data.suggestions,
+        bugs: data.bugs || [],
       });
+    } catch (err) {
+      pushMessage('agent', `AI action failed: ${err.message}`);
     } finally {
       setIsModifying(false);
     }
@@ -83,702 +667,763 @@ export default function AICodeAgent({ initialCode = "", initialLanguage = "pytho
   const explainCode = async () => {
     if (!code.trim()) return;
     setIsModifying(true);
+    pushMessage('user', `Explain logic & complexity of ${activeTab.name}`);
     try {
-      const response = await fetchFromApi("/api/agent/explain", {
-        method: "POST",
-        body: JSON.stringify({ code, language })
+      const res = await fetchFromApi('/api/agent/explain', {
+        method: 'POST',
+        body: JSON.stringify({ code, language: runnableLang }),
       });
-      const data = await response.json();
-      setAiResult({
-        status: "success",
-        modified_code: code,
-        explanation: data.overview || data.summary,
-        complexity: typeof data.complexity === 'object'
-          ? `Time: ${data.complexity.time || '—'} | Space: ${data.complexity.space || '—'}`
-          : data.complexity,
-        logic_steps: data.logic_steps || [],
-        suggestions: data.recommendations || []
+      const data = await res.json();
+      if (data.engine) setLastEngine(data.engine);
+      const complexityText = typeof data.complexity === 'object'
+        ? `Time: ${data.complexity.time || '—'} | Space: ${data.complexity.space || '—'}`
+        : data.complexity;
+      pushMessage('agent', data.overview || data.summary || 'Analysis complete.', {
+        complexity: complexityText,
+        logicSteps: data.logic_steps || [],
+        suggestions: data.recommendations || [],
       });
-      setActiveTab("explanation");
     } catch (err) {
-      setAiResult({ status: "error", explanation: err.message, suggestions: [] });
+      pushMessage('agent', `Explain failed: ${err.message}`);
     } finally {
       setIsModifying(false);
     }
   };
 
-  const applyChanges = () => {
-    if (aiResult && aiResult.modified_code) {
-      setCode(aiResult.modified_code);
-      setAiResult(null);
-      setActiveTab("console");
+  const applyModifiedCode = (newCode) => {
+    if (!newCode) return;
+    updateActiveCode(newCode);
+    syncFileToWorkspace(activeFilePath, newCode);
+    setAiResult(null);
+    pushMessage('agent', `Applied proposed changes to ${activeTab.name} and synced to workspace.`);
+  };
+
+  const handleApplyBugFix = async (bug) => {
+    if (bug.file && repoFiles.some((f) => f.path === bug.file)) {
+      await openRepoFile(bug.file, bug.line_number);
+    }
+    if (bug.suggested_fix) {
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === (bug.file && repoFiles.some((f) => f.path === bug.file) ? bug.file : activeTab.id)
+            ? { ...t, content: bug.buggy_code && t.content.includes(bug.buggy_code) ? t.content.replace(bug.buggy_code, bug.suggested_fix) : bug.suggested_fix }
+            : t,
+        ),
+      );
+      pushMessage('agent', `Applied fix for ${bug.title} in ${bug.file || activeTab.name}.`);
     }
   };
 
-  // Repo Bug Scanner Handler
-  const scanRepoBugs = async (targetUrl = repoUrl) => {
-    if (!targetUrl.trim()) return;
-    setIsScanningRepo(true);
-    setRepoBugsResult(null);
-    try {
-      const response = await fetchFromApi("/api/agent/scan-repo", {
-        method: "POST",
-        body: JSON.stringify({ github_url: targetUrl })
-      });
-      const data = await response.json();
-      setRepoBugsResult(data);
-      if (data.bugs && data.bugs.length > 0) {
-        setExpandedBugId(data.bugs[0].id);
-      }
-    } catch (err) {
-      setRepoBugsResult({
-        status: "error",
-        message: `Failed to audit repository: ${err.message}`
-      });
-    } finally {
-      setIsScanningRepo(false);
+  const handleSyncScroll = (e) => {
+    if (gutterRef.current) {
+      gutterRef.current.scrollTop = e.target.scrollTop;
     }
   };
 
-  // 1-Click Apply Suggested Bug Fix to Code Sandbox
-  const applyBugFixToSandbox = (bug) => {
-    setCode(bug.suggested_fix);
-    setLanguage(bug.language || "python");
-    setViewMode("sandbox");
-    setActiveTab("console");
-  };
-
-  // 1-Click Run & Verify Bug Fix in Runner
-  const runAndVerifyBugFix = async (bug) => {
-    setCode(bug.suggested_fix);
-    setLanguage(bug.language || "python");
-    setViewMode("sandbox");
-    setIsRunning(true);
-    setRunResult(null);
-    setActiveTab("console");
-
-    try {
-      const response = await fetchFromApi("/api/agent/run", {
-        method: "POST",
-        body: JSON.stringify({ code: bug.suggested_fix, language: bug.language || "python" })
-      });
-      const data = await response.json();
-      setRunResult(data);
-    } catch (err) {
-      setRunResult({
-        status: "error",
-        stdout: "",
-        stderr: err.message,
-        duration_ms: 0,
-        exit_code: -1
-      });
-    } finally {
-      setIsRunning(false);
-    }
-  };
-
-  const filteredBugs = repoBugsResult?.bugs
-    ? repoBugsResult.bugs.filter((b) => {
-        if (bugFilter === "ALL") return true;
-        if (bugFilter === "HIGH") return b.severity === "HIGH";
-        if (bugFilter === "MEDIUM") return b.severity === "MEDIUM";
-        if (bugFilter === "Security Vulnerability") return b.category === "Security Vulnerability";
-        return true;
-      })
-    : [];
+  const syntaxCount = allProblems.filter((b) => b.category === 'Syntax Error').length;
+  const logicCount = allProblems.filter((b) => b.category === 'Logic Bug').length;
+  const securityCount = allProblems.filter((b) => b.category === 'Security Vulnerability').length;
 
   return (
-    <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-3xl p-6 shadow-2xl space-y-6">
-      {/* Top Header Bar & Mode Toggle */}
-      <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 pb-4 border-b border-gray-200 dark:border-gray-800">
-        <div className="flex items-center space-x-3">
-          <div className="w-10 h-10 rounded-2xl bg-gradient-to-tr from-blue-600 via-indigo-600 to-purple-600 flex items-center justify-center text-white font-black shadow-lg shadow-blue-500/30">
-            ⚡
-          </div>
-          <div>
-            <h3 className="font-extrabold text-xl text-gray-900 dark:text-white flex items-center gap-2">
-              RepoSense AI Code Agent
-              <span className="text-xs px-2.5 py-0.5 rounded-full bg-blue-100 dark:bg-blue-900/40 text-blue-600 dark:text-blue-300 font-bold">
-                Repo Bug Scanner & Runner
-              </span>
-            </h3>
-            <p className="text-xs text-gray-500">Find bugs in chosen repositories, suggest fixes, run code live, & patch diffs</p>
-          </div>
+    <div className="flex flex-col h-full w-full bg-[#0d1117] text-zinc-200 border-t border-zinc-800 overflow-hidden select-none">
+      {/* Top Compact IDE Toolbar */}
+      <header className="h-12 shrink-0 bg-[#161b22] border-b border-zinc-800 px-3 flex items-center gap-2 overflow-x-auto">
+        <div className="flex items-center gap-2 pr-2 border-r border-zinc-800 shrink-0">
+          <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
+          <span className="text-xs font-bold tracking-wide text-zinc-100">RepoSense IDE</span>
         </div>
 
-        {/* Mode Switcher Pills */}
-        <div className="flex bg-gray-100 dark:bg-gray-800 p-1.5 rounded-2xl border border-gray-200 dark:border-gray-700/60">
-          <button
-            onClick={() => setViewMode("sandbox")}
-            className={`px-5 py-2 rounded-xl text-xs font-extrabold transition-all ${
-              viewMode === "sandbox"
-                ? "bg-white dark:bg-gray-900 text-blue-600 dark:text-blue-400 shadow-md"
-                : "text-gray-500 hover:text-gray-800 dark:hover:text-gray-200"
-            }`}
-          >
-            ⚡ Live Code Sandbox & Runner
-          </button>
-          <button
-            onClick={() => {
-              setViewMode("repo_audit");
-              if (!repoBugsResult && !isScanningRepo) scanRepoBugs();
-            }}
-            className={`px-5 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center space-x-1.5 ${
-              viewMode === "repo_audit"
-                ? "bg-white dark:bg-gray-900 text-emerald-600 dark:text-emerald-400 shadow-md"
-                : "text-gray-500 hover:text-gray-800 dark:hover:text-gray-200"
-            }`}
-          >
-            <span>🔍 Audit Chosen Repo Bugs</span>
-            {repoBugsResult?.total_bugs > 0 && (
-              <span className="px-1.5 py-0.5 rounded-full bg-red-500 text-white text-[10px]">
-                {repoBugsResult.total_bugs}
+        <input
+          type="text"
+          value={repoUrl}
+          onChange={(e) => setRepoUrl(e.target.value)}
+          onKeyDown={(e) => e.key === 'Enter' && loadRepo()}
+          placeholder="https://github.com/owner/repo"
+          className="flex-1 min-w-[200px] max-w-md px-3 py-1.5 rounded-md bg-[#0d1117] border border-zinc-700 text-xs font-mono text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-indigo-500 select-text"
+        />
+
+        <button
+          type="button"
+          onClick={() => loadRepo()}
+          disabled={loadingTree || !repoUrl.trim()}
+          className="px-3 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-xs font-semibold text-zinc-100 disabled:opacity-40 shrink-0"
+        >
+          {loadingTree ? 'Loading…' : 'Open Repo'}
+        </button>
+
+        <button
+          type="button"
+          onClick={scanRepoBugs}
+          disabled={isScanningRepo || !repoUrl.trim()}
+          className="px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white disabled:opacity-40 shrink-0"
+        >
+          {isScanningRepo ? 'Scanning…' : 'Audit Repo'}
+        </button>
+
+        <div className="h-5 w-px bg-zinc-800 mx-1 shrink-0" />
+
+        <button
+          type="button"
+          onClick={auditCurrentFile}
+          disabled={isAuditingFile || !code.trim()}
+          className="px-3 py-1.5 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-xs font-semibold text-amber-300 disabled:opacity-40 shrink-0"
+        >
+          {isAuditingFile ? 'Auditing…' : 'Audit File'}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => syncFileToWorkspace()}
+          disabled={!code}
+          className="px-2.5 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-xs font-semibold text-zinc-200 disabled:opacity-40 shrink-0"
+          title="Save active file to workspace (Ctrl+S)"
+        >
+          Save
+        </button>
+
+        <button
+          type="button"
+          onClick={() => runCode()}
+          disabled={isRunning || !code.trim()}
+          className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white disabled:opacity-40 shrink-0"
+        >
+          {isRunning ? 'Running…' : '▶ Run'}
+        </button>
+
+        <button
+          type="button"
+          onClick={handleClear}
+          disabled={!code && !runResult && !aiResult && !fileAuditResult}
+          className="px-2.5 py-1.5 rounded-md bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-xs font-semibold text-red-300 disabled:opacity-40 shrink-0"
+          title="Clear active editor"
+        >
+          Clear
+        </button>
+      </header>
+
+      {/* Main 3-Pane IDE Body */}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        {/* LEFT SIDEBAR: REPOSITORY EXPLORER */}
+        <aside className="w-60 shrink-0 bg-[#11161d] border-r border-zinc-800 flex flex-col min-h-0">
+          <div className="px-3 py-2 border-b border-zinc-800 flex items-center justify-between">
+            <span className="text-[10px] font-bold uppercase tracking-widest text-zinc-400">
+              Explorer
+            </span>
+            {repoMeta && (
+              <span className="text-[10px] font-mono text-zinc-500 truncate max-w-[120px]" title={repoMeta.repo_name}>
+                {repoMeta.repo}
               </span>
             )}
-          </button>
-        </div>
-      </div>
+          </div>
 
-      {/* MODE 1: REPOSITORY BUG AUDITOR */}
-      {viewMode === "repo_audit" ? (
-        <div className="space-y-6 animate-fade-in-up">
-          {/* Repo Input Bar */}
-          <div className="bg-gray-50 dark:bg-gray-800/40 p-6 rounded-3xl border border-gray-200 dark:border-gray-800 space-y-4">
-            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
-              <label className="text-xs font-bold uppercase tracking-wider text-gray-700 dark:text-gray-300 flex items-center gap-2">
-                <span>Select Repository to Audit for Bugs &amp; Fixes</span>
-              </label>
+          <div className="p-2 border-b border-zinc-800/80">
+            <input
+              type="text"
+              value={fileFilter}
+              onChange={(e) => setFileFilter(e.target.value)}
+              placeholder="Filter files…"
+              className="w-full px-2.5 py-1 rounded bg-[#0d1117] border border-zinc-800 text-[11px] text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-indigo-500 select-text"
+            />
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
+            {explorerError && (
+              <div className="m-1 p-2 rounded bg-red-500/10 border border-red-500/30 text-[11px] text-red-300">
+                {explorerError}
+              </div>
+            )}
+
+            {loadingFile && (
+              <div className="px-2 py-1 text-[11px] text-indigo-300 animate-pulse">
+                Opening {loadingFile.split('/').pop()}…
+              </div>
+            )}
+
+            {repoFiles.length > 0 ? (
+              treeNodes.map((node) => (
+                <FileTreeNode
+                  key={node.path}
+                  node={node}
+                  depth={0}
+                  expandedDirs={expandedDirs}
+                  onToggleDir={handleToggleDir}
+                  activePath={activeTab?.path}
+                  onSelectFile={openRepoFile}
+                  bugCountsByFile={bugCountsByFile}
+                />
+              ))
+            ) : (
+              <div className="p-3 text-[11px] text-zinc-500 leading-relaxed">
+                Paste a GitHub repository URL above and click <span className="text-zinc-300 font-semibold">Open Repo</span> to browse and edit its files here.
+              </div>
+            )}
+          </div>
+
+          <div className="p-2 border-t border-zinc-800 flex items-center justify-between text-[11px]">
+            <button
+              type="button"
+              onClick={() => setActiveTabId(SCRATCH_ID)}
+              className="text-indigo-400 hover:text-indigo-300 font-semibold"
+            >
+              + Scratch Buffer
+            </button>
+            <span className="text-zinc-600 font-mono">{repoFiles.length} files</span>
+          </div>
+        </aside>
+
+        {/* CENTER PANE: CODE EDITOR + BOTTOM PANEL */}
+        <section className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden bg-[#0d1117]">
+          {/* Editor Tabs Bar */}
+          <div className="h-9 shrink-0 bg-[#161b22] border-b border-zinc-800 flex items-center justify-between pr-2 overflow-x-auto">
+            <div className="flex items-center h-full min-w-0">
+              {tabs.map((tab) => {
+                const isActive = tab.id === activeTab?.id;
+                const count = bugCountsByFile[tab.path] || 0;
+                return (
+                  <div
+                    key={tab.id}
+                    onClick={() => setActiveTabId(tab.id)}
+                    className={`h-full px-3 flex items-center gap-2 border-r border-zinc-800 cursor-pointer text-xs font-mono shrink-0 ${
+                      isActive
+                        ? 'bg-[#0d1117] text-zinc-100 border-t-2 border-t-indigo-400'
+                        : 'text-zinc-500 hover:text-zinc-300 hover:bg-zinc-800/40'
+                    }`}
+                  >
+                    <span className={`w-1.5 h-1.5 rounded-full ${getLangDot(tab.language)}`} />
+                    <span className="truncate max-w-[160px]" title={tab.path}>{tab.name}</span>
+                    {count > 0 && (
+                      <span className="text-[10px] font-bold text-red-400">{count}</span>
+                    )}
+                    {tabs.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={(e) => closeTab(tab.id, e)}
+                        className="text-zinc-600 hover:text-zinc-200 ml-1"
+                        aria-label={`Close ${tab.name}`}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
 
-            <div className="flex gap-3">
+            <div className="flex items-center gap-2 shrink-0 pl-2">
+              <select
+                value={language === 'python' || language === 'javascript' ? language : 'python'}
+                onChange={(e) => updateActiveLanguage(e.target.value)}
+                disabled={activeTab?.fromRepo}
+                className="px-2 py-0.5 rounded bg-[#0d1117] border border-zinc-700 text-[11px] font-mono text-zinc-300 disabled:opacity-60 focus:outline-none"
+              >
+                <option value="python">python</option>
+                <option value="javascript">javascript</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Code Area with Line Numbers */}
+          <div className="flex-1 flex min-h-0 overflow-hidden relative font-mono text-[13px] leading-[20px]">
+            <div
+              ref={gutterRef}
+              className="w-12 shrink-0 bg-[#0d1117] border-r border-zinc-800/80 py-3 pr-2 text-right text-zinc-600 select-none overflow-hidden"
+            >
+              {linesArray.map((n) => (
+                <div
+                  key={n}
+                  className={
+                    highlightLine === n
+                      ? 'text-amber-300 bg-amber-500/20 pr-1 -mr-2 font-bold'
+                      : ''
+                  }
+                >
+                  {n}
+                </div>
+              ))}
+            </div>
+            <textarea
+              ref={textareaRef}
+              value={code}
+              onChange={(e) => updateActiveCode(e.target.value)}
+              onScroll={handleSyncScroll}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+                  e.preventDefault();
+                  syncFileToWorkspace();
+                }
+              }}
+              spellCheck="false"
+              placeholder={
+                activeTab?.fromRepo
+                  ? 'Empty file.'
+                  : 'Open a file from the repository explorer or paste Python / JavaScript code here…'
+              }
+              className="flex-1 p-3 bg-[#0d1117] text-zinc-100 placeholder-zinc-600 focus:outline-none resize-none overflow-auto whitespace-pre select-text selection:bg-indigo-500/40"
+            />
+          </div>
+
+          {/* Bottom Panel: Problems / Terminal / Diff */}
+          <div className={`${bottomOpen ? 'h-56' : 'h-8'} shrink-0 border-t border-zinc-800 bg-[#11161d] flex flex-col transition-all`}>
+            <div className="h-8 shrink-0 px-3 bg-[#161b22] border-b border-zinc-800 flex items-center justify-between text-[11px]">
+              <div className="flex items-center gap-4">
+                <button
+                  type="button"
+                  onClick={() => { setBottomOpen(true); setBottomTab('problems'); }}
+                  className={`h-8 border-b-2 font-semibold flex items-center gap-1.5 ${
+                    bottomTab === 'problems' && bottomOpen ? 'border-indigo-400 text-zinc-100' : 'border-transparent text-zinc-500 hover:text-zinc-300'
+                  }`}
+                >
+                  <span>Problems</span>
+                  <span className={`px-1.5 rounded-full text-[10px] ${allProblems.length > 0 ? 'bg-red-500/20 text-red-300' : 'bg-zinc-800 text-zinc-400'}`}>
+                    {allProblems.length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setBottomOpen(true); setBottomTab('terminal'); }}
+                  className={`h-8 border-b-2 font-semibold ${
+                    bottomTab === 'terminal' && bottomOpen ? 'border-emerald-400 text-zinc-100' : 'border-transparent text-zinc-500 hover:text-zinc-300'
+                  }`}
+                >
+                  Terminal
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setBottomOpen(true); setBottomTab('diff'); }}
+                  className={`h-8 border-b-2 font-semibold flex items-center gap-1.5 ${
+                    bottomTab === 'diff' && bottomOpen ? 'border-blue-400 text-zinc-100' : 'border-transparent text-zinc-500 hover:text-zinc-300'
+                  }`}
+                >
+                  <span>Diff</span>
+                  {aiResult?.diff && <span className="w-1.5 h-1.5 rounded-full bg-blue-400" />}
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBottomOpen((v) => !v)}
+                className="text-zinc-500 hover:text-zinc-200 px-1"
+              >
+                {bottomOpen ? '▾' : '▴'}
+              </button>
+            </div>
+
+            {bottomOpen && (
+              <div className="flex-1 overflow-y-auto p-2.5 select-text">
+                {bottomTab === 'problems' && (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-zinc-800/80 text-[11px]">
+                      <div className="flex flex-wrap gap-1">
+                        {[
+                          { id: 'ALL', label: `All (${allProblems.length})` },
+                          { id: 'SYNTAX', label: `Syntax (${syntaxCount})` },
+                          { id: 'LOGIC', label: `Logic (${logicCount})` },
+                          { id: 'SECURITY', label: `Security (${securityCount})` },
+                          { id: 'HIGH', label: 'High' },
+                        ].map((f) => (
+                          <button
+                            key={f.id}
+                            type="button"
+                            onClick={() => setProblemFilter(f.id)}
+                            className={`px-2 py-0.5 rounded font-semibold ${
+                              problemFilter === f.id ? 'bg-indigo-500/25 text-indigo-200' : 'text-zinc-500 hover:text-zinc-300 hover:bg-zinc-800'
+                            }`}
+                          >
+                            {f.label}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setProblemScope('all')}
+                          className={`px-2 py-0.5 rounded ${problemScope === 'all' ? 'bg-zinc-700 text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'}`}
+                        >
+                          All Files
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setProblemScope('file')}
+                          className={`px-2 py-0.5 rounded ${problemScope === 'file' ? 'bg-zinc-700 text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'}`}
+                        >
+                          Current File
+                        </button>
+                      </div>
+                    </div>
+
+                    {filteredProblems.length === 0 ? (
+                      <p className="text-xs text-zinc-500 py-4 text-center">
+                        {allProblems.length === 0
+                          ? 'No problems detected yet. Run "Audit File" or "Audit Repo" to scan for syntax, logic, and security bugs.'
+                          : 'No problems match the current filter.'}
+                      </p>
+                    ) : (
+                      filteredProblems.map((bug, idx) => (
+                        <div
+                          key={bug.id || `${bug.file}-${bug.line_number}-${idx}`}
+                          className="p-2 rounded-lg bg-[#0d1117] border border-zinc-800 hover:border-zinc-700 text-xs space-y-1.5"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleJumpToProblem(bug)}
+                              className="text-left min-w-0 flex-1"
+                            >
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${
+                                  bug.category === 'Syntax Error'
+                                    ? 'bg-rose-500/20 text-rose-300'
+                                    : bug.category === 'Logic Bug'
+                                      ? 'bg-purple-500/20 text-purple-300'
+                                      : bug.category === 'Security Vulnerability'
+                                        ? 'bg-red-500/20 text-red-300'
+                                        : 'bg-amber-500/20 text-amber-300'
+                                }`}>
+                                  {bug.category}
+                                </span>
+                                <span className={`text-[10px] font-bold ${
+                                  bug.severity === 'HIGH' ? 'text-red-400' : bug.severity === 'MEDIUM' ? 'text-amber-400' : 'text-sky-400'
+                                }`}>
+                                  {bug.severity}
+                                </span>
+                                <span className="font-semibold text-zinc-100">{bug.title}</span>
+                                <span className="font-mono text-[10px] text-zinc-500">
+                                  {bug.file}:{bug.line_number}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-zinc-400 mt-0.5">{bug.description}</p>
+                            </button>
+                            {bug.suggested_fix && (
+                              <button
+                                type="button"
+                                onClick={() => handleApplyBugFix(bug)}
+                                className="px-2 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/30 text-emerald-300 text-[10px] font-bold shrink-0"
+                              >
+                                Apply Fix
+                              </button>
+                            )}
+                          </div>
+                          {bug.buggy_code && (
+                            <pre className="p-1.5 rounded bg-red-950/30 border border-red-900/40 text-red-300 font-mono text-[11px] overflow-x-auto whitespace-pre-wrap">
+                              {bug.buggy_code}
+                            </pre>
+                          )}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+
+                {bottomTab === 'terminal' && (
+                  <div
+                    className="h-full flex flex-col font-mono text-xs"
+                    onClick={() => terminalInputRef.current?.focus()}
+                  >
+                    <div className="flex items-center justify-between gap-2 pb-1.5 mb-1.5 border-b border-zinc-800/80 text-[10px] text-zinc-500 shrink-0">
+                      <span className="truncate" title={terminalCwd}>
+                        cwd: {terminalCwd || 'workspace (auto-created on command)'}
+                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            syncFileToWorkspace();
+                          }}
+                          className="text-indigo-400 hover:text-indigo-300 font-semibold"
+                        >
+                          Sync Active File
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setTerminalHistory([]);
+                          }}
+                          className="text-zinc-400 hover:text-zinc-200 font-semibold"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
+                      {terminalHistory.length === 0 && (
+                        <p className="text-zinc-500 text-[11px]">
+                          Interactive shell ready. Try <span className="text-zinc-300">ls</span>, <span className="text-zinc-300">python --version</span>, <span className="text-zinc-300">node -v</span>, <span className="text-zinc-300">python {activeFilePath}</span>, or any shell command.
+                        </p>
+                      )}
+                      {terminalHistory.map((entry) => (
+                        <div key={entry.id} className="space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="text-sky-300 break-all">
+                              <span className="text-emerald-400 font-bold mr-1.5">$</span>
+                              {entry.command}
+                            </div>
+                            <span className={`text-[10px] shrink-0 ${entry.exit_code === 0 ? 'text-zinc-500' : 'text-red-400'}`}>
+                              exit {entry.exit_code} · {entry.duration_ms}ms
+                            </span>
+                          </div>
+                          {entry.stdout && (
+                            <pre className="text-zinc-200 whitespace-pre-wrap break-words leading-relaxed pl-3 border-l border-zinc-800">{entry.stdout}</pre>
+                          )}
+                          {entry.stderr && (
+                            <pre className="text-red-300 whitespace-pre-wrap break-words leading-relaxed pl-3 border-l border-red-800/70">{entry.stderr}</pre>
+                          )}
+                        </div>
+                      ))}
+                      {isRunningCmd && (
+                        <div className="text-amber-300 text-[11px] animate-pulse">Running command…</div>
+                      )}
+                      <div ref={terminalEndRef} />
+                    </div>
+
+                    <div className="flex items-center gap-2 pt-2 mt-1.5 border-t border-zinc-800/80 shrink-0">
+                      <span className="text-emerald-400 font-bold">$</span>
+                      <input
+                        ref={terminalInputRef}
+                        type="text"
+                        value={terminalInput}
+                        onChange={(e) => setTerminalInput(e.target.value)}
+                        onKeyDown={handleTerminalKeyDown}
+                        disabled={isRunningCmd}
+                        placeholder="Enter any command (↑/↓ history, 'clear' to reset)…"
+                        className="flex-1 min-w-0 bg-transparent text-zinc-100 placeholder-zinc-600 focus:outline-none text-xs font-mono"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => execTerminalCommand(terminalInput)}
+                        disabled={isRunningCmd || !terminalInput.trim()}
+                        className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-[10px] font-semibold text-zinc-200 disabled:opacity-40"
+                      >
+                        Run
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {bottomTab === 'diff' && (
+                  <div className="font-mono text-xs space-y-2">
+                    {!aiResult ? (
+                      <p className="text-zinc-500 py-4 text-center">Run any AI edit action from the right panel to preview unified diffs here.</p>
+                    ) : (
+                      <>
+                        <div className="flex items-center justify-between pb-1 border-b border-zinc-800">
+                          <span className="text-zinc-300 font-sans text-xs">{aiResult.explanation}</span>
+                          {aiResult.modified_code && (
+                            <button
+                              type="button"
+                              onClick={() => applyModifiedCode(aiResult.modified_code)}
+                              className="px-3 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-sans font-semibold shrink-0 ml-2"
+                            >
+                              Apply Changes
+                            </button>
+                          )}
+                        </div>
+                        {aiResult.diff ? (
+                          <pre className="leading-relaxed whitespace-pre-wrap">
+                            {aiResult.diff.split('\n').map((line, i) => (
+                              <div
+                                key={i}
+                                className={
+                                  line.startsWith('+')
+                                    ? 'text-emerald-300 bg-emerald-950/40 px-1'
+                                    : line.startsWith('-')
+                                      ? 'text-red-300 bg-red-950/40 px-1'
+                                      : line.startsWith('@@')
+                                        ? 'text-sky-400 font-bold'
+                                        : 'text-zinc-400'
+                                }
+                              >
+                                {line}
+                              </div>
+                            ))}
+                          </pre>
+                        ) : (
+                          <p className="text-zinc-500">No diff generated.</p>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* RIGHT SIDEBAR: AI AGENT PANEL (MINI ANTIGRAVITY) */}
+        <aside className="w-80 shrink-0 bg-[#11161d] border-l border-zinc-800 flex flex-col min-h-0">
+          <div className="px-3 py-2 border-b border-zinc-800 flex items-center justify-between">
+            <span className="text-[10px] font-bold uppercase tracking-widest text-indigo-300 flex items-center gap-1.5">
+              <span className="w-1.5 h-1.5 rounded-full bg-indigo-400" />
+              AI Agent
+            </span>
+            <span className="text-[10px] font-mono text-zinc-500 truncate max-w-[150px]">
+              {activeTab?.name} · {lineCount}L
+            </span>
+          </div>
+
+          {/* Quick Actions */}
+          <div className="p-2 border-b border-zinc-800 grid grid-cols-3 gap-1.5">
+            <button
+              type="button"
+              onClick={auditCurrentFile}
+              disabled={isAuditingFile || !code.trim()}
+              className="py-1 px-2 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-[10px] font-bold disabled:opacity-40"
+            >
+              Audit Logic
+            </button>
+            <button
+              type="button"
+              onClick={() => handleAIAction('fix', 'Fix syntax and logical bugs')}
+              disabled={isModifying || !code.trim()}
+              className="py-1 px-2 rounded bg-red-500/15 hover:bg-red-500/25 text-red-300 border border-red-500/30 text-[10px] font-bold disabled:opacity-40"
+            >
+              Fix Bugs
+            </button>
+            <button
+              type="button"
+              onClick={explainCode}
+              disabled={isModifying || !code.trim()}
+              className="py-1 px-2 rounded bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 text-[10px] font-bold disabled:opacity-40"
+            >
+              Explain
+            </button>
+            <button
+              type="button"
+              onClick={() => handleAIAction('refactor', 'Refactor cleanly and improve readability')}
+              disabled={isModifying || !code.trim()}
+              className="py-1 px-2 rounded bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 border border-blue-500/30 text-[10px] font-bold disabled:opacity-40"
+            >
+              Refactor
+            </button>
+            <button
+              type="button"
+              onClick={() => handleAIAction('optimize', 'Optimize time and space complexity')}
+              disabled={isModifying || !code.trim()}
+              className="py-1 px-2 rounded bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 text-[10px] font-bold disabled:opacity-40"
+            >
+              Optimize
+            </button>
+            <button
+              type="button"
+              onClick={() => handleAIAction('custom', 'Generate unit tests covering edge cases')}
+              disabled={isModifying || !code.trim()}
+              className="py-1 px-2 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 text-[10px] font-bold disabled:opacity-40"
+            >
+              Unit Tests
+            </button>
+          </div>
+
+          {/* Agent Conversation Feed */}
+          <div className="flex-1 overflow-y-auto p-3 space-y-3 select-text text-xs">
+            {agentMessages.length === 0 ? (
+              <div className="text-zinc-500 leading-relaxed space-y-2 pt-2">
+                <p className="text-zinc-300 font-semibold">Ready to inspect code.</p>
+                <p>Open any file from a GitHub repo or write code in the editor, then:</p>
+                <ul className="list-disc list-inside space-y-1 text-[11px]">
+                  <li><span className="text-amber-300">Audit Logic</span> — syntax, logical &amp; AI review</li>
+                  <li><span className="text-indigo-300">Audit Repo</span> — scan the entire repository</li>
+                  <li><span className="text-emerald-300">▶ Run</span> — execute Python / JS live</li>
+                </ul>
+              </div>
+            ) : (
+              agentMessages.map((msg) => (
+                <div
+                  key={msg.id}
+                  className={`p-2.5 rounded-xl border leading-relaxed ${
+                    msg.role === 'user'
+                      ? 'bg-indigo-600/20 border-indigo-500/30 text-indigo-100 ml-4'
+                      : 'bg-[#0d1117] border-zinc-800 text-zinc-300'
+                  }`}
+                >
+                  <div className="whitespace-pre-wrap break-words">{msg.text}</div>
+                  {msg.complexity && (
+                    <div className="mt-2 px-2 py-1 rounded bg-purple-500/15 border border-purple-500/30 font-mono text-[10px] text-purple-300">
+                      {msg.complexity}
+                    </div>
+                  )}
+                  {msg.logicSteps && msg.logicSteps.length > 0 && (
+                    <ol className="mt-2 space-y-1 text-[11px] text-zinc-400 list-decimal list-inside">
+                      {msg.logicSteps.map((s, i) => <li key={i}>{s}</li>)}
+                    </ol>
+                  )}
+                  {msg.modifiedCode && (
+                    <button
+                      type="button"
+                      onClick={() => applyModifiedCode(msg.modifiedCode)}
+                      className="mt-2 w-full py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold"
+                    >
+                      Apply Changes to Editor
+                    </button>
+                  )}
+                  {msg.bugs && msg.bugs.length > 0 && (
+                    <div className="mt-2 space-y-1.5">
+                      {msg.bugs.map((b) => (
+                        <button
+                          key={b.id}
+                          type="button"
+                          onClick={() => handleJumpToProblem(b)}
+                          className="w-full text-left p-1.5 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-[10px]"
+                        >
+                          <span className="font-bold text-amber-300">L{b.line_number}</span>{' '}
+                          <span className="text-zinc-200">{b.title}</span>
+                          <span className="block text-zinc-500">{b.category} · {b.severity}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+            {(isModifying || isAuditingFile || isScanningRepo) && (
+              <div className="text-[11px] text-indigo-300 animate-pulse px-1">Analyzing code…</div>
+            )}
+          </div>
+
+          {/* Prompt Composer */}
+          <div className="p-2.5 border-t border-zinc-800 bg-[#161b22]">
+            <div className="flex gap-1.5">
               <input
                 type="text"
-                value={repoUrl}
-                onChange={(e) => setRepoUrl(e.target.value)}
-                onKeyPress={(e) => e.key === 'Enter' && scanRepoBugs()}
-                placeholder="Enter GitHub Repository URL (e.g. https://github.com/owner/repo)..."
-                className="flex-1 px-4 py-3 rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 text-sm text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none"
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey && prompt.trim() && code.trim()) {
+                    e.preventDefault();
+                    handleAIAction('custom', prompt);
+                  }
+                }}
+                placeholder="Ask AI to edit or fix…"
+                className="flex-1 min-w-0 px-2.5 py-2 rounded-lg bg-[#0d1117] border border-zinc-700 text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-indigo-500 select-text"
               />
               <button
-                onClick={() => scanRepoBugs()}
-                disabled={isScanningRepo || !repoUrl.trim()}
-                className="px-6 py-3 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white font-extrabold rounded-xl shadow-lg transition-all flex items-center space-x-2 shrink-0 disabled:opacity-50"
+                type="button"
+                onClick={() => handleAIAction('custom', prompt)}
+                disabled={isModifying || !prompt.trim() || !code.trim()}
+                className="px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold disabled:opacity-40"
               >
-                {isScanningRepo ? (
-                  <>
-                    <svg className="animate-spin w-4 h-4 text-white" fill="none" viewBox="0 0 24 24">
-                      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
-                    </svg>
-                    <span>Auditing Repo...</span>
-                  </>
-                ) : (
-                  <>
-                    <span>🔍 Audit Repo Bugs</span>
-                  </>
-                )}
+                Send
               </button>
             </div>
           </div>
+        </aside>
+      </div>
 
-          {/* Audit Results Dashboard */}
-          {repoBugsResult && (
-            <div className="space-y-6">
-              {repoBugsResult.status === "error" ? (
-                <div className="p-4 bg-red-500/10 border border-red-500/30 text-red-600 dark:text-red-400 rounded-2xl">
-                  {repoBugsResult.message}
-                </div>
-              ) : (
-                <>
-                  {/* Summary Metric Badges */}
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-                    <div className="p-4 bg-gray-50 dark:bg-gray-800/40 border border-gray-200 dark:border-gray-800 rounded-2xl">
-                      <p className="text-xs font-bold text-gray-500 uppercase">Target Repository</p>
-                      <p className="text-lg font-black text-gray-900 dark:text-white truncate mt-1">{repoBugsResult.repo_name}</p>
-                    </div>
-
-                    <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-2xl">
-                      <p className="text-xs font-bold text-red-600 dark:text-red-400 uppercase">High Severity Bugs</p>
-                      <p className="text-2xl font-black text-red-600 dark:text-red-400 mt-1">{repoBugsResult.high_count}</p>
-                    </div>
-
-                    <div className="p-4 bg-amber-500/10 border border-amber-500/30 rounded-2xl">
-                      <p className="text-xs font-bold text-amber-600 dark:text-amber-400 uppercase">Medium Severity</p>
-                      <p className="text-2xl font-black text-amber-600 dark:text-amber-400 mt-1">{repoBugsResult.medium_count}</p>
-                    </div>
-
-                    <div className="p-4 bg-blue-500/10 border border-blue-500/30 rounded-2xl">
-                      <p className="text-xs font-bold text-blue-600 dark:text-blue-400 uppercase">Total Detected Bugs</p>
-                      <p className="text-2xl font-black text-blue-600 dark:text-blue-400 mt-1">{repoBugsResult.total_bugs}</p>
-                    </div>
-                  </div>
-
-                  {/* Filter Pills */}
-                  <div className="flex flex-wrap gap-2 border-b border-gray-200 dark:border-gray-800 pb-3">
-                    {[
-                      { id: "ALL", label: `All Bugs (${repoBugsResult.bugs.length})` },
-                      { id: "HIGH", label: `🔴 High Severity (${repoBugsResult.high_count})` },
-                      { id: "MEDIUM", label: `🟡 Medium Severity (${repoBugsResult.medium_count})` },
-                      { id: "Security Vulnerability", label: `🛡️ Security Flaws` }
-                    ].map((f) => (
-                      <button
-                        key={f.id}
-                        onClick={() => setBugFilter(f.id)}
-                        className={`px-3.5 py-1.5 rounded-xl font-bold text-xs transition-all ${
-                          bugFilter === f.id
-                            ? "bg-blue-600 text-white shadow-md"
-                            : "bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-400 hover:bg-gray-200"
-                        }`}
-                      >
-                        {f.label}
-                      </button>
-                    ))}
-                  </div>
-
-                  {/* Bug List */}
-                  <div className="space-y-4">
-                    {filteredBugs.map((bug) => (
-                      <div
-                        key={bug.id}
-                        className={`bg-white dark:bg-gray-900 border rounded-2xl p-6 shadow-md transition-all ${
-                          bug.severity === 'HIGH'
-                            ? 'border-red-500/40 hover:border-red-500'
-                            : bug.severity === 'MEDIUM'
-                            ? 'border-amber-500/40 hover:border-amber-500'
-                            : 'border-blue-500/40 hover:border-blue-500'
-                        }`}
-                      >
-                        <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 pb-4 border-b border-gray-200 dark:border-gray-800">
-                          <div>
-                            <div className="flex items-center space-x-2 mb-2">
-                              <span className={`px-2.5 py-0.5 rounded-full text-xs font-black ${
-                                bug.severity === 'HIGH' ? 'bg-red-500/20 text-red-600 dark:text-red-400' :
-                                bug.severity === 'MEDIUM' ? 'bg-amber-500/20 text-amber-600 dark:text-amber-400' :
-                                'bg-blue-500/20 text-blue-600 dark:text-blue-400'
-                              }`}>
-                                {bug.severity}
-                              </span>
-                              <span className="px-2.5 py-0.5 rounded-full bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 text-xs font-bold">
-                                {bug.category}
-                              </span>
-                              <span className="text-xs font-mono text-gray-500">
-                                📁 {bug.file} (Line {bug.line_number})
-                              </span>
-                            </div>
-
-                            <h4 className="font-extrabold text-lg text-gray-900 dark:text-white">
-                              {bug.title}
-                            </h4>
-                          </div>
-
-                          <div className="flex flex-wrap gap-2 shrink-0">
-                            <button
-                              onClick={() => applyBugFixToSandbox(bug)}
-                              className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs shadow-md transition-all flex items-center space-x-1"
-                            >
-                              <span>⚡ Load Fix to Sandbox</span>
-                            </button>
-
-                            <button
-                              onClick={() => runAndVerifyBugFix(bug)}
-                              className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs shadow-md transition-all flex items-center space-x-1"
-                            >
-                              <span>▶️ Run & Verify Fix</span>
-                            </button>
-                          </div>
-                        </div>
-
-                        {/* Description & Explanation */}
-                        <div className="py-4 space-y-3">
-                          <p className="text-sm text-gray-700 dark:text-gray-300 leading-relaxed">
-                            <span className="font-bold text-gray-900 dark:text-white">Risk Analysis: </span>
-                            {bug.description}
-                          </p>
-
-                          <div className="p-3 bg-emerald-950/20 border border-emerald-800/30 rounded-xl text-xs text-emerald-300">
-                            <span className="font-bold text-emerald-400">AI Suggested Resolution: </span>
-                            {bug.explanation}
-                          </div>
-
-                          {/* Buggy Code vs Fixed Code Side-by-Side */}
-                          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 font-mono text-xs pt-2">
-                            <div className="bg-gray-950 rounded-xl p-3 border border-red-900/50">
-                              <div className="text-red-400 font-bold mb-2 pb-1 border-b border-red-900/50">❌ Buggy Code ({bug.file})</div>
-                              <pre className="text-red-300 whitespace-pre-wrap">{bug.buggy_code}</pre>
-                            </div>
-
-                            <div className="bg-gray-950 rounded-xl p-3 border border-emerald-900/50">
-                              <div className="text-emerald-400 font-bold mb-2 pb-1 border-b border-emerald-900/50">✅ AI Proposed Fix</div>
-                              <pre className="text-emerald-300 whitespace-pre-wrap">{bug.suggested_fix}</pre>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </>
-              )}
-            </div>
-          )}
+      {/* Bottom Status Bar */}
+      <footer className="h-6 shrink-0 bg-[#161b22] border-t border-zinc-800 px-3 flex items-center justify-between text-[10px] font-mono text-zinc-400">
+        <div className="flex items-center gap-3">
+          {repoMeta && <span>git:{repoMeta.default_branch}</span>}
+          <span className="text-rose-300">Syntax: {syntaxCount}</span>
+          <span className="text-purple-300">Logic: {logicCount}</span>
+          <span className="text-red-300">Security: {securityCount}</span>
         </div>
-      ) : (
-        /* MODE 2: CODE SANDBOX & RUNNER */
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {/* Left Column: Code Editor & AI Actions */}
-          <div className="space-y-4">
-            <div className="flex justify-between items-center text-xs font-bold text-gray-500 uppercase tracking-wider">
-              <span>Source Code ({language})</span>
-              <div className="flex items-center gap-3">
-                <select
-                  value={language}
-                  onChange={(e) => handleLanguageChange(e.target.value)}
-                  className="px-2.5 py-1 rounded-lg bg-gray-100 dark:bg-gray-800 border border-gray-300 dark:border-gray-700 text-xs font-semibold text-gray-900 dark:text-white outline-none"
-                >
-                  <option value="python">Python 3.x</option>
-                  <option value="javascript">JavaScript (Node)</option>
-                </select>
-                <span className="text-gray-400">{code ? code.split('\n').length : 0} lines</span>
-              </div>
-            </div>
-
-            <div className="relative rounded-2xl overflow-hidden border border-gray-300 dark:border-gray-700 bg-gray-950 font-mono text-sm shadow-inner">
-              <textarea
-                value={code}
-                onChange={(e) => setCode(e.target.value)}
-                rows={16}
-                spellCheck="false"
-                className="w-full p-4 bg-transparent text-emerald-400 focus:outline-none resize-none leading-relaxed tracking-wide selection:bg-blue-500 selection:text-white"
-                placeholder="Type or paste your code here..."
-              />
-            </div>
-
-            {/* Run Button & Toolbar */}
-            <div className="flex justify-between items-center pt-1">
-              <button
-                onClick={runCode}
-                disabled={isRunning || !code.trim()}
-                className="px-6 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white font-extrabold rounded-xl shadow-lg transition-all transform hover:scale-105 flex items-center space-x-2 disabled:opacity-50"
-              >
-                {isRunning ? (
-                  <>
-                    <svg className="animate-spin w-4 h-4 text-white" fill="none" viewBox="0 0 24 24">
-                      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
-                    </svg>
-                    <span>Running...</span>
-                  </>
-                ) : (
-                  <>
-                    <svg className="w-4 h-4 fill-current" viewBox="0 0 24 24">
-                      <path d="M8 5v14l11-7z" />
-                    </svg>
-                    <span>Run Code Snippet</span>
-                  </>
-                )}
-              </button>
-
-              <button
-                onClick={() => { setViewMode("repo_audit"); scanRepoBugs(); }}
-                className="px-4 py-2.5 bg-blue-500/10 hover:bg-blue-500/20 text-blue-600 dark:text-blue-400 font-bold text-xs rounded-xl border border-blue-500/30 transition-all"
-              >
-                🔍 Audit Repo for Bugs
-              </button>
-            </div>
-
-            {/* AI Quick Actions Toolbar */}
-            <div className="space-y-3 pt-2 border-t border-gray-200 dark:border-gray-800">
-              <div className="text-xs font-bold text-gray-500 uppercase tracking-wider">AI Code Actions</div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                <button
-                  onClick={() => handleAIAction("fix", "Fix runtime errors and add exception safety")}
-                  disabled={isModifying || !code.trim()}
-                  className="p-2.5 bg-amber-500/10 hover:bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-500/30 rounded-xl font-bold text-xs transition-all flex items-center justify-center space-x-1.5 disabled:opacity-50"
-                >
-                  <span>⚡ Fix Bugs</span>
-                </button>
-
-                <button
-                  onClick={() => handleAIAction("refactor", "Clean code structure and add comments")}
-                  disabled={isModifying || !code.trim()}
-                  className="p-2.5 bg-blue-500/10 hover:bg-blue-500/20 text-blue-600 dark:text-blue-400 border border-blue-500/30 rounded-xl font-bold text-xs transition-all flex items-center justify-center space-x-1.5 disabled:opacity-50"
-                >
-                  <span>🎨 Refactor</span>
-                </button>
-
-                <button
-                  onClick={() => handleAIAction("optimize", "Optimize performance and memory usage")}
-                  disabled={isModifying || !code.trim()}
-                  className="p-2.5 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 rounded-xl font-bold text-xs transition-all flex items-center justify-center space-x-1.5 disabled:opacity-50"
-                >
-                  <span>🚀 Optimize</span>
-                </button>
-
-                <button
-                  onClick={explainCode}
-                  disabled={isModifying || !code.trim()}
-                  className="p-2.5 bg-purple-500/10 hover:bg-purple-500/20 text-purple-600 dark:text-purple-400 border border-purple-500/30 rounded-xl font-bold text-xs transition-all flex items-center justify-center space-x-1.5 disabled:opacity-50"
-                >
-                  <span>📝 Explain</span>
-                </button>
-              </div>
-
-              {/* Custom AI Prompt Request Bar & Quick Presets */}
-              <div className="space-y-2">
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={prompt}
-                    onChange={(e) => setPrompt(e.target.value)}
-                    onKeyPress={(e) => e.key === 'Enter' && handleAIAction("custom", prompt)}
-                    placeholder="Ask AI Agent to make custom code changes (e.g. 'Add async handling')..."
-                    className="flex-1 px-4 py-2.5 rounded-xl border border-gray-300 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 text-sm text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none"
-                  />
-                  <button
-                    onClick={() => handleAIAction("custom", prompt)}
-                    disabled={isModifying || !prompt.trim() || !code.trim()}
-                    className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs transition-all disabled:opacity-50"
-                  >
-                    {isModifying ? "AI Processing..." : "Modify"}
-                  </button>
-                </div>
-
-                {/* Quick Preset Action Pills */}
-                <div className="flex flex-wrap gap-1.5 pt-1">
-                  {[
-                    { label: "🧪 Unit Tests", text: "Generate comprehensive unit test suite with edge cases" },
-                    { label: "⚡ Async", text: "Convert to non-blocking async/await concurrency" },
-                    { label: "🏷️ Type Hints", text: "Add static type annotations and return types" },
-                    { label: "🛡️ Validation", text: "Add defensive input validation and exception guards" }
-                  ].map((preset, idx) => (
-                    <button
-                      key={idx}
-                      onClick={() => {
-                        setPrompt(preset.text);
-                        handleAIAction("custom", preset.text);
-                      }}
-                      disabled={isModifying || !code.trim()}
-                      className="px-2.5 py-1 rounded-lg bg-gray-100 dark:bg-gray-800/80 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 text-[11px] font-semibold text-gray-600 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-400 border border-gray-200 dark:border-gray-700/60 transition-all disabled:opacity-50"
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Right Column: Terminal Console, AI Diff & Explanation */}
-          <div className="flex flex-col h-full space-y-4">
-            {/* Navigation Tabs */}
-            <div className="flex space-x-2 border-b border-gray-200 dark:border-gray-800 pb-1">
-              <button
-                onClick={() => setActiveTab("console")}
-                className={`px-4 py-2 font-bold text-xs rounded-t-lg transition-colors flex items-center space-x-1.5 ${
-                  activeTab === "console"
-                    ? "border-b-2 border-emerald-500 text-emerald-600 dark:text-emerald-400 bg-emerald-50/50 dark:bg-emerald-950/30"
-                    : "text-gray-500 hover:text-gray-700 dark:hover:text-gray-300"
-                }`}
-              >
-                <span>💻 Terminal Output</span>
-                {runResult && (
-                  <span className={`w-2 h-2 rounded-full ${runResult.status === "success" ? "bg-emerald-500" : "bg-red-500"}`}></span>
-                )}
-              </button>
-
-              <button
-                onClick={() => setActiveTab("diff")}
-                className={`px-4 py-2 font-bold text-xs rounded-t-lg transition-colors flex items-center space-x-1.5 ${
-                  activeTab === "diff"
-                    ? "border-b-2 border-blue-500 text-blue-600 dark:text-blue-400 bg-blue-50/50 dark:bg-blue-950/30"
-                    : "text-gray-500 hover:text-gray-700 dark:hover:text-gray-300"
-                }`}
-              >
-                <span>✨ AI Code Changes & Diff</span>
-                {aiResult?.diff && <span className="px-1.5 py-0.5 text-[10px] bg-blue-500 text-white rounded-full font-extrabold">NEW</span>}
-              </button>
-
-              <button
-                onClick={() => setActiveTab("explanation")}
-                className={`px-4 py-2 font-bold text-xs rounded-t-lg transition-colors ${
-                  activeTab === "explanation"
-                    ? "border-b-2 border-purple-500 text-purple-600 dark:text-purple-400 bg-purple-50/50 dark:bg-purple-950/30"
-                    : "text-gray-500 hover:text-gray-700 dark:hover:text-gray-300"
-                }`}
-              >
-                <span>🔍 AI Analysis</span>
-              </button>
-            </div>
-
-            {/* Tab 1: Terminal Execution Console */}
-            {activeTab === "console" && (
-              <div className="flex-1 flex flex-col bg-gray-950 rounded-2xl border border-gray-800 overflow-hidden font-mono text-xs">
-                <div className="bg-gray-900 px-4 py-2 flex items-center justify-between border-b border-gray-800 text-gray-400">
-                  <span className="flex items-center space-x-2">
-                    <span className="w-2.5 h-2.5 rounded-full bg-red-500"></span>
-                    <span className="w-2.5 h-2.5 rounded-full bg-amber-500"></span>
-                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
-                    <span className="ml-2 text-gray-300 font-semibold">Console Output</span>
-                  </span>
-
-                  {runResult && (
-                    <div className="flex items-center space-x-3">
-                      <span className="text-[10px] text-gray-400">Time: {runResult.duration_ms}ms</span>
-                      <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${runResult.exit_code === 0 ? 'bg-emerald-900/60 text-emerald-300' : 'bg-red-900/60 text-red-300'}`}>
-                        Exit Code: {runResult.exit_code}
-                      </span>
-                    </div>
-                  )}
-                </div>
-
-                <div className="flex-1 p-4 overflow-y-auto space-y-3 min-h-[300px]">
-                  {!runResult ? (
-                    <div className="h-full flex flex-col items-center justify-center text-gray-600 space-y-2 py-12">
-                      <svg className="w-10 h-10 text-gray-700" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
-                      </svg>
-                      <p className="text-gray-500">Click "Run Code Snippet" above to execute this code live.</p>
-                    </div>
-                  ) : (
-                    <>
-                      {runResult.stdout && (
-                        <div>
-                          <div className="text-emerald-400 font-bold mb-1">[STDOUT]</div>
-                          <pre className="text-gray-200 whitespace-pre-wrap leading-relaxed">{runResult.stdout}</pre>
-                        </div>
-                      )}
-
-                      {runResult.stderr && (
-                        <div>
-                          <div className="text-red-400 font-bold mb-1">[STDERR]</div>
-                          <pre className="text-red-300 whitespace-pre-wrap leading-relaxed bg-red-950/40 p-2.5 rounded-lg border border-red-900/40">{runResult.stderr}</pre>
-                        </div>
-                      )}
-
-                      {!runResult.stdout && !runResult.stderr && (
-                        <p className="text-gray-500 italic">Program executed cleanly with no standard output.</p>
-                      )}
-                    </>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* Tab 2: AI Code Changes & Line Diff */}
-            {activeTab === "diff" && (
-              <div className="flex-1 flex flex-col bg-gray-950 rounded-2xl border border-gray-800 overflow-hidden font-mono text-xs">
-                <div className="bg-gray-900 px-4 py-2 flex items-center justify-between border-b border-gray-800">
-                  <span className="font-bold text-gray-300">Proposed Code Diff</span>
-                  {aiResult?.modified_code && (
-                    <button
-                      onClick={applyChanges}
-                      className="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-lg text-xs transition-all shadow-md flex items-center space-x-1"
-                    >
-                      <span>Apply Changes to Code</span>
-                    </button>
-                  )}
-                </div>
-
-                <div className="flex-1 p-4 overflow-y-auto min-h-[300px] space-y-4">
-                  {!aiResult ? (
-                    <div className="h-full flex flex-col items-center justify-center text-gray-600 space-y-2 py-12">
-                      <p className="text-gray-500">Click any AI action button (⚡ Fix, 🎨 Refactor, 🚀 Optimize) to generate code modifications.</p>
-                    </div>
-                  ) : (
-                    <>
-                      {aiResult.explanation && (
-                        <div className="p-3 bg-blue-950/40 border border-blue-800/40 rounded-xl text-blue-200">
-                          <span className="font-bold text-blue-400">AI Change Notes: </span>
-                          <span>{aiResult.explanation}</span>
-                        </div>
-                      )}
-
-                      {aiResult.diff ? (
-                        <pre className="text-gray-300 whitespace-pre-wrap leading-relaxed">
-                          {aiResult.diff.split('\n').map((line, idx) => {
-                            let style = "text-gray-400";
-                            if (line.startsWith('+')) style = "text-emerald-400 bg-emerald-950/50 px-1 rounded";
-                            if (line.startsWith('-')) style = "text-red-400 bg-red-950/50 px-1 rounded";
-                            if (line.startsWith('@@')) style = "text-cyan-400 font-bold";
-                            return <div key={idx} className={style}>{line}</div>;
-                          })}
-                        </pre>
-                      ) : (
-                        <div className="p-4 text-gray-400">No structural diff detected.</div>
-                      )}
-                    </>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* Tab 3: AI Code Analysis */}
-            {activeTab === "explanation" && (
-              <div className="flex-1 p-5 bg-gray-50 dark:bg-gray-800/50 rounded-2xl border border-gray-200 dark:border-gray-800 overflow-y-auto space-y-4 text-sm">
-                <h4 className="font-bold text-gray-900 dark:text-white text-base flex items-center justify-between">
-                  <span>AI Code Architecture & Logic Analysis</span>
-                  {aiResult?.complexity && (
-                    <span className="text-xs px-3 py-1 rounded-full bg-purple-100 dark:bg-purple-900/40 text-purple-700 dark:text-purple-300 font-mono font-bold border border-purple-300 dark:border-purple-800/50">
-                      {typeof aiResult.complexity === 'object'
-                        ? `Time: ${aiResult.complexity.time || '—'} | Space: ${aiResult.complexity.space || '—'}`
-                        : String(aiResult.complexity)}
-                    </span>
-                  )}
-                </h4>
-                {aiResult?.explanation ? (
-                  <div className="space-y-4">
-                    {/* Code Functionality Overview */}
-                    <div className="p-4 bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-300">
-                      <h5 className="font-bold text-gray-900 dark:text-white mb-1.5 text-xs uppercase tracking-wider text-purple-600 dark:text-purple-400">
-                        Code Functionality Overview
-                      </h5>
-                      <p className="leading-relaxed text-sm font-normal">{aiResult.explanation}</p>
-                    </div>
-
-                    {/* Step-by-Step Logic Walkthrough */}
-                    {aiResult.logic_steps && aiResult.logic_steps.length > 0 && (
-                      <div className="p-4 bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-700">
-                        <h5 className="font-bold text-gray-900 dark:text-white mb-2 text-xs uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
-                          Step-by-Step Logic Walkthrough
-                        </h5>
-                        <ul className="space-y-2">
-                          {aiResult.logic_steps.map((step, idx) => (
-                            <li key={idx} className="flex items-start space-x-2 text-xs text-gray-700 dark:text-gray-300">
-                              <span className="w-5 h-5 rounded-full bg-indigo-100 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-400 font-bold flex items-center justify-center shrink-0 text-[10px]">
-                                {idx + 1}
-                              </span>
-                              <span className="leading-relaxed">{step}</span>
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-
-                    {/* Recommended Enhancements */}
-                    {aiResult.suggestions && aiResult.suggestions.length > 0 && (
-                      <div className="p-4 bg-white dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-700">
-                        <h5 className="font-bold text-gray-900 dark:text-white mb-2 text-xs uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
-                          Recommended Enhancements & Optimizations
-                        </h5>
-                        <ul className="space-y-2">
-                          {aiResult.suggestions.map((sug, i) => (
-                            <li key={i} className="flex items-start space-x-2 text-xs text-gray-700 dark:text-gray-300">
-                              <span className="text-emerald-500 font-bold text-sm">✓</span>
-                              <span className="leading-relaxed">{sug}</span>
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <p className="text-gray-500 text-xs">Click "📝 Explain" to get detailed AI feedback on code logic, complexity analysis, and optimization recommendations.</p>
-                )}
-              </div>
-            )}
-          </div>
+        <div className="flex items-center gap-3">
+          {syncStatus && <span className="text-emerald-400">{syncStatus}</span>}
+          {lastEngine && <span className="text-zinc-500">engine: {lastEngine}</span>}
+          <span>{language}</span>
+          <span>Ln {lineCount}</span>
         </div>
-      )}
+      </footer>
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Routes, Route, Link } from 'react-router-dom';
+import { Routes, Route, Link, useLocation } from 'react-router-dom';
 import Home from './pages/Home';
 import RepositoryDetails from './pages/RepositoryDetails';
 import Profile from './pages/Profile';
@@ -16,6 +16,8 @@ import { MeetLayoutContext } from './layouts/meetLayoutContext.js';
 import { SunIcon, MoonIcon } from './components/icons';
 
 function MainAppShell() {
+  const location = useLocation();
+  const isIdeRoute = location.pathname === '/ai-agent';
   const [isDarkMode, setIsDarkMode] = useState(false);
 
   // Toggle theme logic
@@ -74,7 +76,7 @@ function MainAppShell() {
         </nav>
 
         {/* Main Content Area Routing */}
-        <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
+        <main className={isIdeRoute ? "w-full" : "max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12"}>
           <Routes>
             <Route path="/" element={<Home />} />
             <Route path="/repo/:id" element={<RepositoryDetails />} />

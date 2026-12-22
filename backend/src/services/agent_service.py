@@ -9,9 +9,13 @@ import requests
 import re
 import ast
 import traceback
+from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 
+from src.config.settings import settings
 from src.integrations.github import GitHubAnalyzer
+
+_WORKSPACES_ROOT = Path(__file__).resolve().parent.parent.parent / "storage" / "ide_workspaces"
 
 
 class CodeAgentService:
@@ -22,6 +26,7 @@ class CodeAgentService:
         self.openai_api_key = os.getenv("OPENAI_API_KEY")
         self.timeout = int(os.getenv("OLLAMA_TIMEOUT", "60"))
         self._cached_ollama_model = None
+        _WORKSPACES_ROOT.mkdir(parents=True, exist_ok=True)
 
     # -------------------------------------------------------------------------
     # LLM Connectivity & Health Probing
@@ -331,56 +336,229 @@ class CodeAgentService:
                     pass
 
     # -------------------------------------------------------------------------
-    # Code Modification (Bug Fixes, Optimization, Refactoring, Custom Prompts)
+    # IDE Workspace & Real Interactive Terminal Execution
     # -------------------------------------------------------------------------
-    def modify_code(self, code: str, prompt: str = "", action: str = "refactor", language: str = "python") -> dict:
+    def _resolve_workspace_dir(self, session_id: str) -> Path:
+        safe_id = re.sub(r"[^a-zA-Z0-9._-]", "_", (session_id or "default").strip()) or "default"
+        ws_dir = (_WORKSPACES_ROOT / safe_id).resolve()
+        ws_root = _WORKSPACES_ROOT.resolve()
+        if ws_root not in ws_dir.parents and ws_dir != ws_root:
+            raise ValueError("Invalid workspace session ID.")
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        return ws_dir
+
+    def sync_workspace_file(self, session_id: str, path: str, content: str) -> dict:
+        """Writes an active IDE file buffer into the session workspace directory."""
+        if not path or not path.strip():
+            return {"status": "error", "message": "File path is required."}
+        ws_dir = self._resolve_workspace_dir(session_id)
+        rel_clean = path.replace("\\", "/").lstrip("/")
+        if ".." in rel_clean.split("/"):
+            return {"status": "error", "message": "Invalid relative file path."}
+        target = (ws_dir / rel_clean).resolve()
+        if ws_dir not in target.parents and target != ws_dir:
+            return {"status": "error", "message": "File path escapes workspace."}
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content or "", encoding="utf-8")
+            return {
+                "status": "success",
+                "path": rel_clean,
+                "workspace": str(ws_dir),
+            }
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
+
+    def exec_terminal_command(self, session_id: str, command: str, cwd: Optional[str] = None) -> dict:
+        """Executes a real shell command inside the IDE session workspace directory."""
+        cmd_str = (command or "").strip()
+        if not cmd_str:
+            return {
+                "status": "success",
+                "stdout": "",
+                "stderr": "",
+                "exit_code": 0,
+                "duration_ms": 0,
+                "cwd": cwd or str(self._resolve_workspace_dir(session_id)),
+            }
+
+        ws_dir = self._resolve_workspace_dir(session_id)
+        run_cwd = ws_dir
+        if cwd and cwd.strip():
+            candidate = Path(cwd.strip())
+            if not candidate.is_absolute():
+                candidate = (ws_dir / candidate).resolve()
+            else:
+                candidate = candidate.resolve()
+            if candidate.exists() and candidate.is_dir():
+                run_cwd = candidate
+
+        # Handle standalone `cd <path>` directly so cwd persists across commands
+        cd_match = re.match(r"^cd\s+(.+)$", cmd_str, re.IGNORECASE)
+        if cd_match and not any(op in cmd_str for op in ("&&", "||", ";", "|")):
+            dest_raw = cd_match.group(1).strip().strip('"').strip("'")
+            if dest_raw in ("~", ""):
+                dest = ws_dir
+            else:
+                dest = (run_cwd / dest_raw).resolve() if not Path(dest_raw).is_absolute() else Path(dest_raw).resolve()
+            if dest.exists() and dest.is_dir():
+                return {
+                    "status": "success",
+                    "stdout": "",
+                    "stderr": "",
+                    "exit_code": 0,
+                    "duration_ms": 0,
+                    "cwd": str(dest),
+                }
+            return {
+                "status": "error",
+                "stdout": "",
+                "stderr": f"Directory not found: {dest_raw}",
+                "exit_code": 1,
+                "duration_ms": 0,
+                "cwd": str(run_cwd),
+            }
+
+        start_time = time.time()
+        try:
+            if os.name == "nt":
+                shell_cmd = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd_str]
+            else:
+                shell_cmd = ["/bin/sh", "-c", cmd_str]
+
+            env = os.environ.copy()
+            env["PYTHONIOENCODING"] = "utf-8"
+
+            proc = subprocess.run(
+                shell_cmd,
+                cwd=str(run_cwd),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                env=env,
+            )
+            duration = round((time.time() - start_time) * 1000, 2)
+            return {
+                "status": "success" if proc.returncode == 0 else "error",
+                "stdout": proc.stdout,
+                "stderr": proc.stderr,
+                "exit_code": proc.returncode,
+                "duration_ms": duration,
+                "cwd": str(run_cwd),
+            }
+        except subprocess.TimeoutExpired:
+            return {
+                "status": "error",
+                "stdout": "",
+                "stderr": "Command timed out (30s limit exceeded). Avoid interactive blocking commands.",
+                "exit_code": -1,
+                "duration_ms": 30000,
+                "cwd": str(run_cwd),
+            }
+        except Exception as e:
+            return {
+                "status": "error",
+                "stdout": "",
+                "stderr": f"Terminal execution error: {str(e)}",
+                "exit_code": -1,
+                "duration_ms": 0,
+                "cwd": str(run_cwd),
+            }
+
+    # -------------------------------------------------------------------------
+    # Code Modification (File-Aware Edits + Automatic Post-Edit Bug Audit)
+    # -------------------------------------------------------------------------
+    def modify_code(
+        self,
+        code: str,
+        prompt: str = "",
+        action: str = "refactor",
+        language: str = "python",
+        filename: str = "",
+    ) -> dict:
         """
-        Coordinates code changes across AI models and autonomous engine.
-        Provides REAL bug fixing (root cause resolution, not swallowing exceptions),
-        REAL algorithmic optimizations, and detailed explanations.
+        Coordinates file- & language-aware code changes across LLM and autonomous engine,
+        and automatically audits the modified code for syntax/logic/security bugs.
         """
         code = code or ""
         prompt = prompt or ""
         action = action or "refactor"
-        language = language or "python"
+        target_filename = filename or (
+            "script.js" if language in ("javascript", "js") else
+            "script.ts" if language in ("typescript", "ts") else
+            "script.py"
+        )
+        detected_lang = language or self._detect_language(target_filename)
+
+        bugs_before, _ = self._audit_single_content(target_filename, code, detected_lang, use_llm=False)
+
+        result: Optional[dict] = None
 
         # 1. Attempt LLM generation if available
         system_instruction = (
-            "You are RepoSense AI Code Engineering Agent. Your task is to modify code with utmost precision.\n"
+            "You are RepoSense AI Code Engineering Agent inside an IDE.\n"
+            "Your task is to edit the provided source file strictly relevant to its filename, language, imports, and existing architecture.\n"
             "Rules:\n"
-            "1. NEVER wrap bugs in dummy try/except blocks to hide them. Fix the ROOT CAUSE directly.\n"
-            "2. If action='fix': Diagnose the exact runtime or syntax bug (ZeroDivisionError, IndexError, KeyError, TypeError, NameError) and fix it cleanly.\n"
-            "3. If action='optimize': Reduce asymptotic time/space complexity (e.g. O(N^2) -> O(N) using Hash Maps, Sets, memoization, vectorization).\n"
-            "4. Return ONLY valid JSON matching:\n"
-            '{\n  "modified_code": "<complete updated code>",\n  "explanation": "<detailed explanation of what was fixed or optimized>",\n  "suggestions": ["suggestion 1", "suggestion 2"]\n}'
+            "1. Keep edits strictly idiomatic to the file's language and preserve existing APIs, names, and intent.\n"
+            "2. NEVER wrap bugs in dummy try/except blocks to hide them. Fix the ROOT CAUSE directly.\n"
+            "3. Ensure the modified code has ZERO syntax errors and NO logical bugs (off-by-one, wrong condition, dead code, mutable defaults, div-by-zero).\n"
+            "4. If the user asks to add a feature or change logic, implement it accurately for this specific source file.\n"
+            "5. Return ONLY valid JSON matching:\n"
+            '{\n  "modified_code": "<complete updated file content>",\n  "explanation": "<specific explanation of changes made for this file>",\n  "suggestions": ["suggestion 1", "suggestion 2"]\n}'
         )
-        llm_prompt = f"Action: {action}\nLanguage: {language}\nUser Instructions: {prompt}\n\nOriginal Code:\n```{language}\n{code}\n```"
+        bugs_context = ""
+        if bugs_before:
+            bugs_context = "\nDetected Issues in Current File:\n" + "\n".join(
+                f"- Line {b['line_number']} [{b['category']}/{b['severity']}]: {b['title']} — {b['description']}"
+                for b in bugs_before[:10]
+            )
+        llm_prompt = (
+            f"Filename: {target_filename}\n"
+            f"Language: {detected_lang}\n"
+            f"Action: {action}\n"
+            f"User Instructions: {prompt or f'Perform {action} cleanly on {target_filename}'}\n"
+            f"{bugs_context}\n\n"
+            f"Current File Content:\n```{detected_lang}\n{code}\n```"
+        )
 
         llm_data = self._query_llm_json(system_instruction, llm_prompt)
         if llm_data and llm_data.get("modified_code"):
             modified_code = llm_data["modified_code"].strip()
-            diff = self._generate_diff(code, modified_code)
-            explanation = llm_data.get("explanation", f"Successfully performed {action} on code.")
-            suggestions = llm_data.get("suggestions", ["Verify output with test suite execution."])
-            return {
+            result = {
                 "status": "success",
                 "modified_code": modified_code,
-                "diff": diff,
-                "explanation": explanation,
-                "suggestions": suggestions,
-                "engine": "llm"
+                "diff": self._generate_diff(code, modified_code),
+                "explanation": llm_data.get("explanation", f"Updated {target_filename} ({action})."),
+                "suggestions": llm_data.get("suggestions", ["Run the file in Terminal to verify behavior."]),
+                "engine": "llm",
             }
 
-        # 2. Autonomous High-Performance Code Intelligence Engine
-        combined_intent = f"{action} {prompt}".lower()
-        if action == "fix" or any(k in combined_intent for k in ["fix", "bug", "error", "exception", "crash"]):
-            return self._autonomous_fix_bugs(code, prompt, language)
-        elif action == "optimize" or any(k in combined_intent for k in ["optimize", "performance", "speed", "complexity", "o(n)", "memory", "fast"]):
-            return self._autonomous_optimize(code, prompt, language)
-        elif action == "refactor" or "clean" in combined_intent or "structure" in combined_intent:
-            return self._autonomous_refactor(code, prompt, language)
-        else:
-            return self._autonomous_custom_action(code, prompt, language)
+        # 2. Autonomous File-Aware Code Intelligence Engine fallback
+        if result is None:
+            combined_intent = f"{action} {prompt}".lower()
+            if action == "fix" or any(k in combined_intent for k in ["fix", "bug", "error", "exception", "crash", "debug"]):
+                result = self._autonomous_fix_bugs(code, prompt, detected_lang)
+            elif action == "optimize" or any(k in combined_intent for k in ["optimize", "performance", "speed", "complexity", "o(n)", "memory", "fast"]):
+                result = self._autonomous_optimize(code, prompt, detected_lang)
+            elif action == "refactor" or "clean" in combined_intent or "structure" in combined_intent:
+                result = self._autonomous_refactor(code, prompt, detected_lang)
+            else:
+                result = self._autonomous_custom_action(code, prompt, detected_lang)
+
+        # Always re-audit the resulting code so the IDE reports exact remaining bugs
+        final_code = result.get("modified_code", code)
+        bugs_after, _ = self._audit_single_content(target_filename, final_code, detected_lang, use_llm=False)
+        for idx, b in enumerate(bugs_after, start=1):
+            b["id"] = f"edit-bug-{idx}"
+
+        result["filename"] = target_filename
+        result["language"] = detected_lang
+        result["bugs_before_count"] = len(bugs_before)
+        result["bugs_after_count"] = len(bugs_after)
+        result["bugs"] = bugs_after
+        return result
 
     # -------------------------------------------------------------------------
     # Autonomous Engine: Proper Bug Fixer
@@ -528,6 +706,22 @@ class CodeAgentService:
                 modified = True
                 notes.append(f"Replaced '!= None' with idiomatic 'is not None' at line {idx+1}")
 
+            # 4. Off-by-one loop bound: range(len(arr) + 1) -> range(len(arr))
+            if re.search(r'range\s*\(\s*len\([^)]+\)\s*\+\s*1\s*\)', line):
+                line = re.sub(r'len\(([^)]+)\)\s*\+\s*1', r'len(\1)', line)
+                modified = True
+                notes.append(f"Fixed off-by-one loop bound `range(len(...) + 1)` at line {idx+1}")
+
+            # 5. Identity check `is` / `is not` with string/number literals
+            if re.search(r'\bis\s+not\s+([\'"]|\d)', line):
+                line = re.sub(r'\bis\s+not\s+(?=[\'"]|\d)', '!= ', line)
+                modified = True
+                notes.append(f"Replaced identity `is not` with value `!=` at line {idx+1}")
+            elif re.search(r'\bis\s+([\'"]|\d)', line):
+                line = re.sub(r'\bis\s+(?=[\'"]|\d)', '== ', line)
+                modified = True
+                notes.append(f"Replaced identity `is` with value `==` at line {idx+1}")
+
             new_lines.append(line)
 
         fixed_code = "\n".join(new_lines)
@@ -659,9 +853,23 @@ class CodeAgentService:
                 notes.append(f"Upgraded loose equality '==' to strict '===' at line {idx+1}")
 
             # 3. Off-by-one in for loop: i <= arr.length -> i < arr.length
-            if re.search(r'for\s*\(\s*let\s+i\s*=\s*0;\s*i\s*<=\s*([a-zA-Z0-9_]+)\.length;', line):
-                line = re.sub(r'i\s*<=\s*([a-zA-Z0-9_]+)\.length', r'i < \1.length', line)
-                notes.append(f"Fixed off-by-one loop condition to 'i < arr.length' at line {idx+1}")
+            if re.search(r'for\s*\([^;]*;\s*[a-zA-Z_$][\w$]*\s*<=\s*([a-zA-Z_$][\w$.]*)\.length\s*;', line):
+                line = re.sub(r'<=\s*([a-zA-Z_$][\w$.]*\.length)', r'< \1', line, count=1)
+                notes.append(f"Fixed off-by-one loop condition to '< arr.length' at line {idx+1}")
+
+            # 4. Assignment inside if/while condition
+            assign_cond = re.search(r'\b(if|while)\s*\(\s*([a-zA-Z_$][\w$]*)\s*=\s*([^=][^)]*)\)', line)
+            if assign_cond and "!=" not in assign_cond.group(0) and "==" not in assign_cond.group(0):
+                line = re.sub(r'(\b(?:if|while)\s*\(\s*[a-zA-Z_$][\w$]*)\s*=\s*', r'\1 === ', line, count=1)
+                notes.append(f"Changed assignment '=' to strict comparison '===' at line {idx+1}")
+
+            # 5. Direct NaN comparison
+            nan_cmp = re.search(r'([a-zA-Z_$][\w$.]*)\s*(===|==|!==|!=)\s*NaN\b', line)
+            if nan_cmp:
+                var, op = nan_cmp.group(1), nan_cmp.group(2)
+                repl = f"!Number.isNaN({var})" if op.startswith("!") else f"Number.isNaN({var})"
+                line = line.replace(nan_cmp.group(0), repl)
+                notes.append(f"Replaced broken NaN comparison with `{repl}` at line {idx+1}")
 
             new_lines.append(line)
 
@@ -905,8 +1113,26 @@ class CodeAgentService:
         prompt_lower = prompt.lower()
         is_python = language.lower() in ["python", "py"]
 
-        # Intent 1: Unit Tests
-        if any(k in prompt_lower for k in ["test", "unittest", "pytest"]):
+        # Intent 1: Unit Tests (language-aware)
+        if any(k in prompt_lower for k in ["test", "unittest", "pytest", "jest"]):
+            if not is_python:
+                func_match = re.search(r'function\s+([a-zA-Z0-9_$]+)\s*\(', code)
+                func_name = func_match.group(1) if func_match else "targetFn"
+                test_code = (
+                    f"{code}\n\n"
+                    f"// --- Unit Test Stub ---\n"
+                    f"import assert from 'node:assert/strict';\n"
+                    f"console.log('Testing {func_name}...');\n"
+                    f"assert.ok(typeof {func_name} === 'function', '{func_name} should be a function');\n"
+                )
+                return {
+                    "status": "success",
+                    "modified_code": test_code,
+                    "diff": self._generate_diff(code, test_code),
+                    "explanation": f"Generated Node.js assert test stub for `{func_name}`.",
+                    "suggestions": ["Run with `node <filename>` in the Terminal."],
+                    "engine": "autonomous_test_generator",
+                }
             func_match = re.search(r'def\s+([a-zA-Z0-9_]+)\s*\((.*?)\):', code)
             func_name = func_match.group(1) if func_match else "target_function"
             args = func_match.group(2) if func_match else ""
@@ -945,8 +1171,18 @@ class CodeAgentService:
                 "engine": "autonomous_test_generator"
             }
 
-        # Intent 2: Async / Concurrency
+        # Intent 2: Async / Concurrency (language-aware)
         if any(k in prompt_lower for k in ["async", "await", "concurrent", "non-blocking"]):
+            if not is_python:
+                new_code = re.sub(r'\bfunction\s+([a-zA-Z0-9_$]+)', r'async function \1', code)
+                return {
+                    "status": "success",
+                    "modified_code": new_code,
+                    "diff": self._generate_diff(code, new_code),
+                    "explanation": "Converted JavaScript function declarations to `async function`.",
+                    "suggestions": ["Await async calls and handle rejected promises properly."],
+                    "engine": "autonomous_async_converter",
+                }
             new_code = re.sub(r'\bdef\s+([a-zA-Z0-9_]+)', r'async def \1', code)
             header = "import asyncio\n\n"
             footer = "\n\n# Run with asyncio event loop:\n# asyncio.run(main())"
@@ -1123,245 +1359,1369 @@ class CodeAgentService:
         }
 
     # -------------------------------------------------------------------------
-    # Repository Bug Auditor (Real Source Code Auditing)
+    # Repository IDE Helpers & Real Bug Auditor (Syntax + Logic + Security + AI)
     # -------------------------------------------------------------------------
-    def scan_repo_bugs(self, github_url: str) -> dict:
-        """
-        Audits a chosen repository for REAL bugs, security vulnerabilities, and exceptions
-        by inspecting actual source files and config files fetched from GitHub.
-        """
-        analyzer = GitHubAnalyzer()
+    def _detect_language(self, filepath: str) -> str:
+        ext = os.path.splitext(filepath.lower())[1]
+        return {
+            ".py": "python",
+            ".js": "javascript",
+            ".mjs": "javascript",
+            ".cjs": "javascript",
+            ".jsx": "javascript",
+            ".ts": "typescript",
+            ".tsx": "typescript",
+            ".json": "json",
+            ".html": "html",
+            ".css": "css",
+            ".md": "markdown",
+            ".yml": "yaml",
+            ".yaml": "yaml",
+            ".sql": "sql",
+            ".sh": "shell",
+            ".bat": "batch",
+            ".ps1": "powershell",
+            ".go": "go",
+            ".rs": "rust",
+            ".java": "java",
+            ".c": "c",
+            ".cpp": "cpp",
+            ".h": "c",
+            ".cs": "csharp",
+            ".php": "php",
+            ".rb": "ruby",
+            ".toml": "toml",
+        }.get(ext, "text")
+
+    def get_repo_tree(self, github_url: str) -> dict:
+        """Returns the real file tree of a GitHub repository for the IDE Explorer."""
+        cleaned_url = (github_url or "").strip()
+        if not cleaned_url:
+            return {"status": "error", "message": "Please enter a valid GitHub repository URL.", "files": []}
+
+        analyzer = GitHubAnalyzer(github_token=settings.github_token)
         try:
-            repo_data = analyzer.analyze_github_repo(github_url)
+            owner, repo = analyzer.extract_repo_info(cleaned_url)
+            metadata = analyzer._get_repo_metadata(owner, repo)
+            default_branch = metadata.get("default_branch", "main")
+            tree = analyzer._get_file_tree(owner, repo, branch=default_branch)
         except Exception as e:
-            return {
-                "status": "error",
-                "message": f"Could not analyze repository '{github_url}': {str(e)}",
-                "bugs": []
-            }
+            return {"status": "error", "message": str(e), "files": []}
 
-        repo_name = repo_data.get("name", "Repository")
-        config_files = repo_data.get("config_files", {})
-        key_source_files = repo_data.get("key_source_files", {})
-        tech_stack = repo_data.get("tech_stack", [])
+        ignored = (
+            "node_modules/", ".git/", "__pycache__/", "dist/", "build/", ".next/",
+            ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".woff", ".woff2",
+            ".ttf", ".pdf", ".zip", ".tar", ".sqlite", ".db", ".pyc",
+        )
+        files = []
+        for item in tree:
+            if item.get("type") != "blob":
+                continue
+            path = item.get("name", "")
+            path_lower = path.lower()
+            if any(x in path_lower for x in ignored):
+                continue
+            files.append({
+                "path": path,
+                "size": item.get("size", 0) or 0,
+                "language": self._detect_language(path),
+            })
 
-        bugs = []
-        bug_id_counter = 1
+        return {
+            "status": "success",
+            "repo_name": f"{owner}/{metadata.get('name', repo)}",
+            "owner": owner,
+            "repo": metadata.get("name", repo),
+            "default_branch": default_branch,
+            "description": metadata.get("description", ""),
+            "language": metadata.get("language", ""),
+            "stars": metadata.get("stars", 0),
+            "files": files,
+        }
 
-        all_files = {}
-        all_files.update(config_files)
-        all_files.update(key_source_files)
+    def get_repo_file(self, github_url: str, path: str, branch: Optional[str] = None) -> dict:
+        """Fetches real raw source content of a single file in a GitHub repository."""
+        cleaned_url = (github_url or "").strip()
+        if not cleaned_url or not path:
+            return {"status": "error", "message": "Repository URL and file path are required."}
 
-        # Scan each REAL file fetched from the repo
-        for filepath, content in all_files.items():
-            if not content or not isinstance(content, str):
+        analyzer = GitHubAnalyzer(github_token=settings.github_token)
+        try:
+            owner, repo = analyzer.extract_repo_info(cleaned_url)
+            target_branch = branch
+            if not target_branch:
+                metadata = analyzer._get_repo_metadata(owner, repo)
+                target_branch = metadata.get("default_branch", "main")
+            content = analyzer.get_file_content(owner, repo, path, branch=target_branch)
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
+
+        return {
+            "status": "success",
+            "path": path,
+            "branch": target_branch,
+            "language": self._detect_language(path),
+            "line_count": len(content.splitlines()),
+            "content": content,
+        }
+
+    def _is_placeholder_secret(self, value: str) -> bool:
+        v = value.strip().lower().strip("'\"")
+        if len(v) < 6:
+            return True
+        placeholder_markers = (
+            "your_", "your-", "example", "placeholder", "changeme", "change_me",
+            "dummy", "sample", "test", "mock", "xxx", "todo", "replace",
+            "<", ">", "${", "{{", "none", "null", "empty", "insert", "enter",
+        )
+        return any(m in v for m in placeholder_markers)
+
+    def _check_balanced_delimiters(self, filepath: str, content: str, lines: List[str], language: str) -> Optional[dict]:
+        """Lexer-aware bracket/brace/paren balance & unterminated string syntax check."""
+        stack: List[Tuple[str, int, int]] = []
+        pairs = {")": "(", "}": "{", "]": "["}
+        i = 0
+        n = len(content)
+        line_no = 1
+        col_no = 1
+        in_str: Optional[str] = None
+        in_line_comment = False
+        in_block_comment = False
+
+        while i < n:
+            ch = content[i]
+            nxt = content[i + 1] if i + 1 < n else ""
+
+            if ch == "\n":
+                line_no += 1
+                col_no = 1
+                in_line_comment = False
+                if in_str in ("'", '"'):
+                    # Unterminated single/double-quoted string on JS line
+                    buggy = lines[line_no - 2].strip() if 0 <= line_no - 2 < len(lines) else ""
+                    if not buggy.endswith("\\"):
+                        return {
+                            "title": f"Unterminated String Literal in `{os.path.basename(filepath)}`",
+                            "file": filepath,
+                            "line_number": line_no - 1,
+                            "severity": "HIGH",
+                            "category": "Syntax Error",
+                            "description": f"Unterminated `{in_str}` string literal at line {line_no - 1} in `{filepath}`.",
+                            "buggy_code": buggy,
+                            "suggested_fix": f"{buggy}{in_str}",
+                            "explanation": f"Close the string literal with a matching `{in_str}` quote.",
+                            "diff": self._generate_diff(buggy, f"{buggy}{in_str}"),
+                            "language": language,
+                        }
+                i += 1
                 continue
 
-            lines = content.splitlines()
-            is_py = filepath.endswith('.py')
-            is_js = filepath.endswith(('.js', '.jsx', '.ts', '.tsx'))
+            if in_line_comment:
+                i += 1
+                col_no += 1
+                continue
 
-            # 1. Hardcoded Secrets & API Keys
-            for idx, line in enumerate(lines):
-                line_str = line.strip()
-                if line_str.startswith("#") or line_str.startswith("//"):
+            if in_block_comment:
+                if ch == "*" and nxt == "/":
+                    in_block_comment = False
+                    i += 2
+                    col_no += 2
                     continue
-                if any(k in line_str.lower() for k in ["api_key", "secret_key", "password", "aws_secret", "private_key"]):
-                    if any(quote in line_str for quote in ['="', "='", ": '", ': "']) and not "os.getenv" in line_str and not "process.env" in line_str:
-                        if len(line_str) > 15 and not "dummy" in line_str.lower():
-                            buggy = line.strip()
-                            fixed = "import os\n# Loaded securely from environment\n" + re.sub(r'(=|:)\s*[\'"][^\'"]+[\'"]', r'\1 os.getenv("API_KEY")', buggy) if is_py else "// Loaded securely from environment\n" + re.sub(r'(=|:)\s*[\'"][^\'"]+[\'"]', r'\1 process.env.API_KEY', buggy)
-                            bugs.append({
-                                "id": f"bug-{bug_id_counter}",
-                                "title": f"Hardcoded Sensitive Credential in `{os.path.basename(filepath)}`",
-                                "file": filepath,
-                                "line_number": idx + 1,
-                                "severity": "HIGH",
-                                "category": "Security Vulnerability",
-                                "description": f"Detected potential hardcoded secret or credential in `{filepath}`. Storing keys directly in code exposes the project to credential theft.",
-                                "buggy_code": buggy,
-                                "suggested_fix": fixed,
-                                "explanation": "Extract sensitive keys to environment variables (`os.getenv` or `process.env`).",
-                                "diff": self._generate_diff(buggy, fixed),
-                                "language": "python" if is_py else "javascript"
-                            })
-                            bug_id_counter += 1
-                            break
+                i += 1
+                col_no += 1
+                continue
 
-            # 2. SQL Injection / Insecure Query Formatting
-            for idx, line in enumerate(lines):
-                if any(sql_word in line.lower() for sql_word in ["select ", "insert into", "delete from", "update "]):
-                    if "%s" in line or "f\"" in line or "f'" in line or ("+" in line and ("query" in line.lower() or "sql" in line.lower())):
-                        buggy = line.strip()
-                        fixed = "# Use parameterized queries to prevent SQL injection\ncursor.execute('SELECT * FROM table WHERE id = ?', (user_id,))"
-                        bugs.append({
-                            "id": f"bug-{bug_id_counter}",
-                            "title": f"SQL Injection Risk in `{os.path.basename(filepath)}`",
-                            "file": filepath,
-                            "line_number": idx + 1,
-                            "severity": "HIGH",
-                            "category": "Security Vulnerability",
-                            "description": "Detected dynamic string interpolation inside a SQL query statement. This allows attackers to manipulate SQL commands.",
-                            "buggy_code": buggy,
-                            "suggested_fix": fixed,
-                            "explanation": "Use parameterized queries / prepared statements instead of string concatenation.",
-                            "diff": self._generate_diff(buggy, fixed),
-                            "language": "python" if is_py else "javascript"
-                        })
-                        bug_id_counter += 1
+            if in_str:
+                if ch == "\\":
+                    i += 2
+                    col_no += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+                i += 1
+                col_no += 1
+                continue
+
+            # Comments
+            if ch == "/" and nxt == "/":
+                in_line_comment = True
+                i += 2
+                col_no += 2
+                continue
+            if ch == "/" and nxt == "*":
+                in_block_comment = True
+                i += 2
+                col_no += 2
+                continue
+            # Skip regex literals crudely when not preceded by identifier/digit/)
+            if ch in ("'", '"', "`"):
+                in_str = ch
+                i += 1
+                col_no += 1
+                continue
+
+            if ch in ("(", "{", "["):
+                stack.append((ch, line_no, col_no))
+            elif ch in pairs:
+                if not stack:
+                    buggy = lines[line_no - 1].strip() if 1 <= line_no <= len(lines) else ch
+                    return {
+                        "title": f"Unexpected Closing `{ch}` in `{os.path.basename(filepath)}`",
+                        "file": filepath,
+                        "line_number": line_no,
+                        "severity": "HIGH",
+                        "category": "Syntax Error",
+                        "description": f"Found unmatched closing delimiter `{ch}` at line {line_no}, column {col_no}.",
+                        "buggy_code": buggy,
+                        "suggested_fix": f"// Remove unexpected `{ch}` or add matching `{pairs[ch]}`\n{buggy}",
+                        "explanation": f"Every closing `{ch}` must match an opening `{pairs[ch]}`.",
+                        "diff": "",
+                        "language": language,
+                    }
+                open_ch, open_line, _ = stack.pop()
+                if open_ch != pairs[ch]:
+                    buggy = lines[line_no - 1].strip() if 1 <= line_no <= len(lines) else ch
+                    return {
+                        "title": f"Mismatched Delimiter `{open_ch}` vs `{ch}` in `{os.path.basename(filepath)}`",
+                        "file": filepath,
+                        "line_number": line_no,
+                        "severity": "HIGH",
+                        "category": "Syntax Error",
+                        "description": f"Opening `{open_ch}` from line {open_line} is closed by `{ch}` at line {line_no}, column {col_no}.",
+                        "buggy_code": buggy,
+                        "suggested_fix": f"// Ensure `{open_ch}` (line {open_line}) matches its closing delimiter",
+                        "explanation": f"Replace `{ch}` with the expected closing delimiter matching `{open_ch}`.",
+                        "diff": "",
+                        "language": language,
+                    }
+
+            i += 1
+            col_no += 1
+
+        if stack:
+            open_ch, open_line, open_col = stack[-1]
+            buggy = lines[open_line - 1].strip() if 1 <= open_line <= len(lines) else open_ch
+            return {
+                "title": f"Unclosed `{open_ch}` in `{os.path.basename(filepath)}`",
+                "file": filepath,
+                "line_number": open_line,
+                "severity": "HIGH",
+                "category": "Syntax Error",
+                "description": f"Opening delimiter `{open_ch}` at line {open_line}, column {open_col} is never closed.",
+                "buggy_code": buggy,
+                "suggested_fix": f"{buggy}  // Add missing closing delimiter",
+                "explanation": f"Add the matching closing delimiter for `{open_ch}` opened on line {open_line}.",
+                "diff": "",
+                "language": language,
+            }
+
+        return None
+
+    def _audit_js_syntax_with_node(self, filepath: str, content: str, lines: List[str]) -> Optional[dict]:
+        """Uses `node --check` to detect real JS syntax errors."""
+        if not filepath.endswith((".js", ".mjs", ".cjs")):
+            return None
+        ext = os.path.splitext(filepath)[1] or ".js"
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", suffix=ext, delete=False, encoding="utf-8") as tmp:
+                tmp.write(content)
+                tmp_path = tmp.name
+            proc = subprocess.run(
+                ["node", "--check", tmp_path],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if proc.returncode != 0 and proc.stderr:
+                stderr = proc.stderr.strip()
+                line_match = re.search(r':(\d+)\n', stderr)
+                lineno = int(line_match.group(1)) if line_match else 1
+                err_lines = [l for l in stderr.splitlines() if "SyntaxError" in l or "Error:" in l]
+                err_msg = err_lines[0].strip() if err_lines else stderr.splitlines()[-1].strip()
+                buggy = lines[lineno - 1].strip() if 1 <= lineno <= len(lines) else ""
+                return {
+                    "title": f"JavaScript Syntax Error in `{os.path.basename(filepath)}`",
+                    "file": filepath,
+                    "line_number": lineno,
+                    "severity": "HIGH",
+                    "category": "Syntax Error",
+                    "description": err_msg,
+                    "buggy_code": buggy or stderr[:200],
+                    "suggested_fix": f"// Fix syntax error at line {lineno}: {err_msg}\n{buggy}",
+                    "explanation": f"Node.js parser reported: {err_msg}",
+                    "diff": "",
+                    "language": "javascript",
+                }
+        except Exception:
+            return None
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except Exception:
+                    pass
+        return None
+
+    def _check_unreachable_after_jump(self, stmts: List[ast.stmt]) -> Optional[Tuple[ast.stmt, ast.stmt]]:
+        for idx, stmt in enumerate(stmts[:-1]):
+            if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+                return stmt, stmts[idx + 1]
+        return None
+
+    def _audit_python_ast(self, filepath: str, content: str, lines: List[str], *, check_syntax: bool = True) -> List[dict]:
+        """Runs real AST-based Syntax, Logic, Runtime, and Security checks on Python source code."""
+        findings = []
+        try:
+            tree = ast.parse(content)
+        except SyntaxError as exc:
+            # Skip only when file likely got truncated at the 25KB remote fetch boundary
+            is_truncated = len(content) >= 24900 and (exc.lineno or 0) >= max(1, len(lines) - 2)
+            if check_syntax and not is_truncated:
+                lineno = exc.lineno or 1
+                buggy = lines[lineno - 1].strip() if 1 <= lineno <= len(lines) else (exc.text or "").strip()
+                err_type = type(exc).__name__
+                fix = f"# Fix {err_type} at line {lineno}: {exc.msg}\n{buggy}"
+                findings.append({
+                    "title": f"{err_type}: {exc.msg}",
+                    "file": filepath,
+                    "line_number": lineno,
+                    "severity": "HIGH",
+                    "category": "Syntax Error",
+                    "description": f"`{err_type}` at line {lineno}, column {exc.offset or 1} in `{filepath}`: {exc.msg}. This prevents the file from executing.",
+                    "buggy_code": buggy,
+                    "suggested_fix": fix,
+                    "explanation": f"Resolve the Python `{err_type}` ({exc.msg}) on line {lineno}.",
+                    "diff": self._generate_diff(buggy, fix),
+                    "language": "python",
+                })
+            return findings
+
+        seen_keys = set()
+
+        def add_finding(rule: str, title: str, line_no: int, severity: str, category: str, desc: str, buggy: str, fix: str, expl: str):
+            key = (rule, line_no if category in ("Logic Bug", "Syntax Error") else 0)
+            if key in seen_keys:
+                return
+            if rule in {k[0] for k in seen_keys} and category not in ("Logic Bug", "Syntax Error"):
+                return
+            seen_keys.add(key)
+            findings.append({
+                "title": title,
+                "file": filepath,
+                "line_number": line_no,
+                "severity": severity,
+                "category": category,
+                "description": desc,
+                "buggy_code": buggy,
+                "suggested_fix": fix,
+                "explanation": expl,
+                "diff": self._generate_diff(buggy, fix),
+                "language": "python",
+            })
+
+        def get_line(lineno: int) -> str:
+            if 1 <= lineno <= len(lines):
+                return lines[lineno - 1].strip()
+            return ""
+
+        def get_src_segment(node: ast.AST) -> str:
+            seg = ast.get_source_segment(content, node)
+            return seg.strip() if seg else get_line(getattr(node, "lineno", 1))
+
+        def has_loop_exit(stmts: List[ast.stmt]) -> bool:
+            for s in stmts:
+                for sub in ast.walk(s):
+                    if isinstance(sub, (ast.Break, ast.Return, ast.Raise, ast.Yield, ast.YieldFrom)):
+                        return True
+            return False
+
+        for node in ast.walk(tree):
+            # --- 1. Unreachable code in any statement block ---
+            for body_attr in ("body", "orelse", "finalbody"):
+                stmts = getattr(node, body_attr, None)
+                if isinstance(stmts, list) and len(stmts) >= 2:
+                    pair = self._check_unreachable_after_jump(stmts)
+                    if pair:
+                        jump_stmt, dead_stmt = pair
+                        dead_line = getattr(dead_stmt, "lineno", jump_stmt.lineno + 1)
+                        buggy = get_line(dead_line)
+                        jump_name = type(jump_stmt).__name__.lower()
+                        fix = f"# Remove unreachable code after `{jump_name}` or reorder the control flow"
+                        add_finding(
+                            "unreachable_code",
+                            f"Unreachable Code After `{jump_name}` in `{os.path.basename(filepath)}`",
+                            dead_line,
+                            "HIGH",
+                            "Logic Bug",
+                            f"Statement on line {dead_line} in `{filepath}` can never execute because line {jump_stmt.lineno} unconditionally executes `{jump_name}`.",
+                            buggy,
+                            fix,
+                            f"Move this logic before `{jump_name}` (line {jump_stmt.lineno}) or remove the dead statement.",
+                        )
+
+            # --- 2. Function logic checks ---
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                # Mutable default argument
+                defaults = list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]
+                for default in defaults:
+                    if isinstance(default, (ast.List, ast.Dict, ast.Set)):
+                        sig_line = get_line(node.lineno)
+                        literal = "[]" if isinstance(default, ast.List) else ("{}" if isinstance(default, ast.Dict) else "set()")
+                        fix = f"# Replace mutable default with None inside `{node.name}`\n{sig_line}\n    # if param is None:\n    #     param = {literal}"
+                        add_finding(
+                            "mutable_default",
+                            f"Mutable Default Argument in `{node.name}`",
+                            node.lineno,
+                            "MEDIUM",
+                            "Logic Bug",
+                            f"Function `{node.name}` uses a mutable default (`{literal}`), so mutations persist across subsequent calls.",
+                            sig_line,
+                            fix,
+                            "Use `None` as the default value and initialize a fresh collection inside the function body.",
+                        )
                         break
 
-            # 3. Command Injection (shell=True or os.system)
-            for idx, line in enumerate(lines):
-                if "subprocess." in line and "shell=True" in line:
-                    buggy = line.strip()
-                    fixed = line.replace("shell=True", "shell=False").strip()
-                    bugs.append({
-                        "id": f"bug-{bug_id_counter}",
-                        "title": f"Subprocess Command Injection with `shell=True` in `{os.path.basename(filepath)}`",
+                # Inconsistent return (returns value in one path, bare return in another)
+                value_returns = []
+                bare_returns = []
+                for sub in ast.walk(node):
+                    if sub is not node and isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                        continue
+                    if isinstance(sub, ast.Return):
+                        if sub.value is not None:
+                            value_returns.append(sub)
+                        else:
+                            bare_returns.append(sub)
+                if value_returns and bare_returns:
+                    bare = bare_returns[0]
+                    buggy = get_line(bare.lineno)
+                    add_finding(
+                        "inconsistent_return",
+                        f"Inconsistent Return Value in `{node.name}`",
+                        bare.lineno,
+                        "MEDIUM",
+                        "Logic Bug",
+                        f"`{node.name}` returns a value on some paths (e.g., line {value_returns[0].lineno}) but uses bare `return` (implicitly returning `None`) on line {bare.lineno}.",
+                        buggy,
+                        "return None  # Explicitly return a consistent type/value",
+                        "Return an explicit default value or raise an exception so callers receive consistent return types.",
+                    )
+
+            # --- 3. Duplicate dict keys ---
+            if isinstance(node, ast.Dict):
+                seen_dict_keys: Dict[str, int] = {}
+                for k in node.keys:
+                    if isinstance(k, ast.Constant):
+                        key_repr = repr(k.value)
+                        if key_repr in seen_dict_keys:
+                            buggy = get_line(k.lineno)
+                            add_finding(
+                                "duplicate_dict_key",
+                                f"Duplicate Dictionary Key `{key_repr}` in `{os.path.basename(filepath)}`",
+                                k.lineno,
+                                "HIGH",
+                                "Logic Bug",
+                                f"Key `{key_repr}` is defined on line {seen_dict_keys[key_repr]} and silently overwritten on line {k.lineno}.",
+                                buggy,
+                                f"# Remove or rename duplicate key `{key_repr}`",
+                                "Each key in a dictionary literal must be unique to avoid silent data loss.",
+                            )
+                        else:
+                            seen_dict_keys[key_repr] = k.lineno
+
+            # --- 4. Duplicate if / elif branch conditions ---
+            if isinstance(node, ast.If):
+                seen_conds: Dict[str, int] = {}
+                cur: Optional[ast.If] = node
+                while isinstance(cur, ast.If):
+                    cond_dump = ast.dump(cur.test)
+                    if cond_dump in seen_conds:
+                        buggy = get_line(cur.lineno)
+                        cond_src = get_src_segment(cur.test)
+                        add_finding(
+                            "duplicate_elif",
+                            f"Duplicate Branch Condition `{cond_src[:40]}`",
+                            cur.lineno,
+                            "HIGH",
+                            "Logic Bug",
+                            f"Condition `{cond_src}` on line {cur.lineno} duplicates line {seen_conds[cond_dump]}, so this branch can never run.",
+                            buggy,
+                            f"# Fix condition — `{cond_src}` was already checked on line {seen_conds[cond_dump]}",
+                            "Update the duplicated `elif` condition to test the intended distinct case.",
+                        )
+                    else:
+                        seen_conds[cond_dump] = cur.lineno
+                    cur = cur.orelse[0] if len(cur.orelse) == 1 and isinstance(cur.orelse[0], ast.If) else None
+
+            # --- 5. Always-true / always-false & nonsensical comparisons ---
+            if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+                op = node.ops[0]
+                left = node.left
+                right = node.comparators[0]
+                buggy = get_line(node.lineno)
+                seg = get_src_segment(node)
+
+                # Self-comparison (x == x, x != x, x < x, etc.)
+                if ast.dump(left) == ast.dump(right) and not isinstance(left, ast.Call):
+                    add_finding(
+                        "self_compare",
+                        f"Redundant Self-Comparison `{seg[:40]}`",
+                        node.lineno,
+                        "HIGH",
+                        "Logic Bug",
+                        f"Expression `{seg}` compares a value to itself, which is almost always a typo (wrong variable name).",
+                        buggy,
+                        f"# Check variable names in: {seg}",
+                        "Compare against the intended second variable or expression instead of itself.",
+                    )
+
+                # len(x) < 0 or len(x) == -1
+                if isinstance(left, ast.Call) and isinstance(left.func, ast.Name) and left.func.id == "len":
+                    if isinstance(right, ast.Constant) and isinstance(right.value, int):
+                        if (isinstance(op, ast.Lt) and right.value <= 0) or (isinstance(op, ast.Eq) and right.value < 0) or (isinstance(op, ast.GtE) and right.value == 0):
+                            add_finding(
+                                "impossible_len",
+                                f"Always-True/False Length Check `{seg[:40]}`",
+                                node.lineno,
+                                "HIGH",
+                                "Logic Bug",
+                                f"`len(...)` is always >= 0, so `{seg}` produces a constant boolean result regardless of input.",
+                                buggy,
+                                buggy.replace(seg, f"{get_src_segment(left)} == 0"),
+                                "Use `len(x) == 0` / `not x` to check emptiness, or `len(x) > 0` for non-empty.",
+                            )
+
+                # `is` / `is not` with non-singleton literal
+                if isinstance(op, (ast.Is, ast.IsNot)):
+                    bad_lit = (
+                        (isinstance(right, ast.Constant) and right.value not in (None, True, False) and isinstance(right.value, (str, bytes, int, float)))
+                        or isinstance(right, (ast.List, ast.Dict, ast.Set, ast.Tuple))
+                    )
+                    if bad_lit:
+                        fixed_op = "==" if isinstance(op, ast.Is) else "!="
+                        fixed = re.sub(r'\bis\s+not\b' if isinstance(op, ast.IsNot) else r'\bis\b', fixed_op, buggy, count=1)
+                        add_finding(
+                            "is_literal",
+                            f"Identity Check `is` Against Literal in `{os.path.basename(filepath)}`",
+                            node.lineno,
+                            "MEDIUM",
+                            "Logic Bug",
+                            f"`{seg}` compares object identity instead of value equality, which fails unpredictably for strings, numbers, and containers.",
+                            buggy,
+                            fixed,
+                            f"Use value equality (`{fixed_op}`) instead of identity (`is` / `is not`).",
+                        )
+
+            # --- 6. Contradictory boolean op (x and not x / x or not x / x and x) ---
+            if isinstance(node, ast.BoolOp) and len(node.values) >= 2:
+                dumps = [ast.dump(v) for v in node.values]
+                if len(dumps) != len(set(dumps)) and not any(isinstance(v, ast.Call) for v in node.values):
+                    seg = get_src_segment(node)
+                    add_finding(
+                        "dup_bool_operand",
+                        f"Duplicate Operand in Boolean Expression `{seg[:40]}`",
+                        node.lineno,
+                        "MEDIUM",
+                        "Logic Bug",
+                        f"Boolean expression `{seg}` repeats the exact same sub-expression — likely a copy-paste logic bug.",
+                        get_line(node.lineno),
+                        f"# Verify both sides of `{seg}` check the intended conditions",
+                        "Check for a mistyped variable name in the repeated operand.",
+                    )
+                for v in node.values:
+                    if isinstance(v, ast.UnaryOp) and isinstance(v.op, ast.Not):
+                        if ast.dump(v.operand) in dumps:
+                            seg = get_src_segment(node)
+                            op_str = "and" if isinstance(node.op, ast.And) else "or"
+                            add_finding(
+                                "contradictory_bool",
+                                f"Always-{'False' if op_str == 'and' else 'True'} Condition `{seg[:40]}`",
+                                node.lineno,
+                                "HIGH",
+                                "Logic Bug",
+                                f"`{seg}` combines a condition with its negation via `{op_str}`, making the result constant.",
+                                get_line(node.lineno),
+                                f"# Review contradictory `{op_str}` condition on line {node.lineno}",
+                                "Fix the negated operand or boolean operator so the branch logic is reachable.",
+                            )
+
+            # --- 7. Comparison as standalone statement (x == 5 instead of x = 5) ---
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Compare):
+                buggy = get_line(node.lineno)
+                if "assert" not in buggy:
+                    fixed = re.sub(r'==', '=', buggy, count=1) if "==" in buggy else buggy
+                    add_finding(
+                        "compare_as_stmt",
+                        f"Comparison Statement Has No Effect in `{os.path.basename(filepath)}`",
+                        node.lineno,
+                        "HIGH",
+                        "Logic Bug",
+                        f"Line {node.lineno} evaluates `{buggy}` and discards the boolean result — did you mean assignment (`=`) or `assert`?",
+                        buggy,
+                        fixed,
+                        "Use `=` for assignment, `return` the comparison, or wrap it in an `if` / `assert`.",
+                    )
+
+            # --- 8. Self-assignment (x = x) ---
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                def _dump_no_ctx(n: ast.AST) -> str:
+                    return re.sub(r", ctx=(?:Load|Store|Del)\(\)", "", ast.dump(n))
+                if _dump_no_ctx(node.targets[0]) == _dump_no_ctx(node.value):
+                    buggy = get_line(node.lineno)
+                    add_finding(
+                        "self_assign",
+                        f"Self-Assignment `{buggy[:40]}`",
+                        node.lineno,
+                        "MEDIUM",
+                        "Logic Bug",
+                        f"Line {node.lineno} assigns a variable directly to itself, leaving state unchanged.",
+                        buggy,
+                        f"# Fix right-hand side of assignment: {buggy}",
+                        "Assign the intended computed value or attribute instead of the same variable.",
+                    )
+
+            # --- 9. Literal division by zero ---
+            if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                if isinstance(node.right, ast.Constant) and isinstance(node.right.value, (int, float)) and node.right.value == 0:
+                    buggy = get_line(node.lineno)
+                    add_finding(
+                        "div_by_zero_literal",
+                        f"Division by Zero in `{os.path.basename(filepath)}`",
+                        node.lineno,
+                        "HIGH",
+                        "Logic Bug",
+                        f"Line {node.lineno} unconditionally divides/modulos by `0`, always raising `ZeroDivisionError`.",
+                        buggy,
+                        f"# Guard divisor before division:\n# if divisor != 0:\n#     {buggy}",
+                        "Ensure the divisor is non-zero before performing division or modulo.",
+                    )
+
+            # --- 10. Off-by-one loop `range(len(x) + 1)` & mutating list while iterating ---
+            if isinstance(node, ast.For):
+                if (
+                    isinstance(node.iter, ast.Call)
+                    and isinstance(node.iter.func, ast.Name)
+                    and node.iter.func.id == "range"
+                    and len(node.iter.args) == 1
+                    and isinstance(node.iter.args[0], ast.BinOp)
+                    and isinstance(node.iter.args[0].op, ast.Add)
+                    and isinstance(node.iter.args[0].left, ast.Call)
+                    and isinstance(node.iter.args[0].left.func, ast.Name)
+                    and node.iter.args[0].left.func.id == "len"
+                ):
+                    buggy = get_line(node.lineno)
+                    fixed = re.sub(r'len\(([^)]+)\)\s*\+\s*1', r'len(\1)', buggy)
+                    add_finding(
+                        "off_by_one_range",
+                        f"Possible Off-by-One Loop Bound in `{os.path.basename(filepath)}`",
+                        node.lineno,
+                        "HIGH",
+                        "Logic Bug",
+                        f"`range(len(...) + 1)` iterates one element past the last valid index, risking `IndexError`.",
+                        buggy,
+                        fixed,
+                        "Use `range(len(seq))` (or iterate directly over elements) to stay within bounds.",
+                    )
+
+                if isinstance(node.iter, ast.Name):
+                    iter_name = node.iter.id
+                    for sub in ast.walk(node):
+                        if (
+                            isinstance(sub, ast.Call)
+                            and isinstance(sub.func, ast.Attribute)
+                            and isinstance(sub.func.value, ast.Name)
+                            and sub.func.value.id == iter_name
+                            and sub.func.attr in ("remove", "pop", "append", "clear")
+                        ):
+                            buggy = get_line(sub.lineno)
+                            add_finding(
+                                "mutate_while_iter",
+                                f"Mutating `{iter_name}` While Iterating Over It",
+                                sub.lineno,
+                                "HIGH",
+                                "Logic Bug",
+                                f"Calling `{iter_name}.{sub.func.attr}()` while looping over `{iter_name}` causes skipped elements or infinite loops.",
+                                buggy,
+                                f"for item in list({iter_name}):  # iterate over a shallow copy\n    {buggy}",
+                                f"Iterate over a copy (`list({iter_name})`) or build a new filtered list using a comprehension.",
+                            )
+                            break
+
+            # --- 11. Infinite loop (`while True:` without any exit statement) ---
+            if isinstance(node, ast.While):
+                if isinstance(node.test, ast.Constant) and node.test.value is True:
+                    if not has_loop_exit(node.body):
+                        buggy = get_line(node.lineno)
+                        add_finding(
+                            "infinite_loop",
+                            f"Potential Infinite Loop (`while True` Without Exit)",
+                            node.lineno,
+                            "MEDIUM",
+                            "Logic Bug",
+                            f"`while True:` on line {node.lineno} has no `break`, `return`, `raise`, or `yield` inside its body.",
+                            buggy,
+                            "while condition:  # Add an explicit termination condition or break\n    ...",
+                            "Ensure there is a reachable exit condition (`break` / `return`) if this is not an intentional daemon loop.",
+                        )
+
+            # --- 12. Dangerous calls & missing timeout ---
+            if isinstance(node, ast.Call):
+                call_name = ""
+                if isinstance(node.func, ast.Name):
+                    call_name = node.func.id
+                elif isinstance(node.func, ast.Attribute):
+                    call_name = f"{node.func.value.id}.{node.func.attr}" if isinstance(node.func.value, ast.Name) else node.func.attr
+                buggy = get_line(node.lineno)
+
+                if call_name in ("eval", "exec"):
+                    add_finding(
+                        f"unsafe_{call_name}",
+                        f"Unsafe `{call_name}()` Execution in `{os.path.basename(filepath)}`",
+                        node.lineno,
+                        "HIGH",
+                        "Security Vulnerability",
+                        f"`{call_name}()` executes arbitrary Python code and poses a critical code injection risk.",
+                        buggy,
+                        f"# Replace `{call_name}()` with `ast.literal_eval()` or safe parsing",
+                        f"Avoid `{call_name}()` on dynamic input.",
+                    )
+                elif call_name in ("pickle.loads", "pickle.load"):
+                    add_finding(
+                        "unsafe_pickle",
+                        f"Insecure Deserialization via `{call_name}`",
+                        node.lineno,
+                        "HIGH",
+                        "Security Vulnerability",
+                        f"`{call_name}` can execute arbitrary code on untrusted payloads.",
+                        buggy,
+                        "import json\ndata = json.loads(raw_data)",
+                        "Use JSON or another safe serialization format.",
+                    )
+                elif call_name == "yaml.load" and not any(kw.arg == "Loader" for kw in node.keywords):
+                    add_finding(
+                        "unsafe_yaml",
+                        "Unsafe `yaml.load()` Without SafeLoader",
+                        node.lineno,
+                        "HIGH",
+                        "Security Vulnerability",
+                        "Calling `yaml.load()` without a safe loader allows arbitrary object instantiation.",
+                        buggy,
+                        buggy.replace("yaml.load(", "yaml.safe_load("),
+                        "Use `yaml.safe_load()` or pass `Loader=yaml.SafeLoader`.",
+                    )
+                elif call_name == "os.system":
+                    add_finding(
+                        "os_system",
+                        "Command Injection Risk via `os.system()`",
+                        node.lineno,
+                        "HIGH",
+                        "Security Vulnerability",
+                        "`os.system()` invokes a shell and risks command injection.",
+                        buggy,
+                        "subprocess.run(['cmd', 'arg'], check=True, shell=False)",
+                        "Use `subprocess.run([...], shell=False)`.",
+                    )
+                elif call_name.startswith("subprocess.") and any(
+                    kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                    for kw in node.keywords
+                ):
+                    add_finding(
+                        "subprocess_shell",
+                        "Subprocess Command Injection (`shell=True`)",
+                        node.lineno,
+                        "HIGH",
+                        "Security Vulnerability",
+                        f"Running `{call_name}` with `shell=True` allows shell metacharacter injection.",
+                        buggy,
+                        buggy.replace("shell=True", "shell=False"),
+                        "Pass command args as a list with `shell=False`.",
+                    )
+                elif call_name in ("requests.get", "requests.post", "requests.put", "requests.delete", "requests.patch"):
+                    if not any(kw.arg == "timeout" for kw in node.keywords):
+                        fix = re.sub(r'\)\s*$', ', timeout=15)', buggy) if buggy.endswith(")") else f"{buggy}  # Add timeout=15"
+                        add_finding(
+                            "requests_no_timeout",
+                            f"HTTP Request Missing `timeout` in `{os.path.basename(filepath)}`",
+                            node.lineno,
+                            "MEDIUM",
+                            "Reliability",
+                            f"`{call_name}()` has no `timeout` argument and can hang indefinitely.",
+                            buggy,
+                            fix,
+                            "Pass an explicit `timeout=` parameter (e.g. `timeout=15`).",
+                        )
+
+            # --- 13. Bare except / silent except ---
+            if isinstance(node, ast.ExceptHandler):
+                if node.type is None:
+                    add_finding(
+                        "bare_except",
+                        f"Bare `except:` Clause in `{os.path.basename(filepath)}`",
+                        node.lineno,
+                        "MEDIUM",
+                        "Runtime Exception",
+                        "Bare `except:` catches `KeyboardInterrupt` and `SystemExit`.",
+                        get_line(node.lineno),
+                        "except Exception as exc:\n    raise",
+                        "Catch specific exception types or `Exception as exc`.",
+                    )
+                elif len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
+                    add_finding(
+                        "silent_except",
+                        f"Silently Swallowed Exception in `{os.path.basename(filepath)}`",
+                        node.lineno,
+                        "LOW",
+                        "Code Smell",
+                        "Exception handler contains only `pass`, hiding failures.",
+                        f"{get_line(node.lineno)}\n    pass",
+                        f"{get_line(node.lineno)}\n    # Log or handle error explicitly",
+                        "Log or handle errors instead of silently ignoring them.",
+                    )
+
+        return findings
+
+    def _audit_javascript_file(self, filepath: str, content: str, lines: List[str], *, check_syntax: bool = True) -> List[dict]:
+        """Runs real Syntax, Logic, Runtime, and Security checks on JS/TS/JSX/TSX source files."""
+        findings = []
+        seen_keys = set()
+        lang = self._detect_language(filepath)
+        if lang not in ("javascript", "typescript"):
+            lang = "javascript"
+
+        def add_finding(rule: str, title: str, line_no: int, severity: str, category: str, desc: str, buggy: str, fix: str, expl: str):
+            key = (rule, line_no if category in ("Logic Bug", "Syntax Error") else 0)
+            if key in seen_keys:
+                return
+            if rule in {k[0] for k in seen_keys} and category not in ("Logic Bug", "Syntax Error"):
+                return
+            seen_keys.add(key)
+            findings.append({
+                "title": title,
+                "file": filepath,
+                "line_number": line_no,
+                "severity": severity,
+                "category": category,
+                "description": desc,
+                "buggy_code": buggy,
+                "suggested_fix": fix,
+                "explanation": expl,
+                "diff": self._generate_diff(buggy, fix),
+                "language": lang,
+            })
+
+        # --- Syntax check (Node parser for pure JS, delimiter lexer for JSX/TS) ---
+        if check_syntax:
+            node_err = self._audit_js_syntax_with_node(filepath, content, lines)
+            if node_err:
+                findings.append(node_err)
+            elif len(content) < 24900 and filepath.endswith((".jsx", ".tsx", ".ts")):
+                delim_err = self._check_balanced_delimiters(filepath, content, lines, lang)
+                if delim_err:
+                    findings.append(delim_err)
+
+        is_jsx = filepath.endswith((".jsx", ".tsx"))
+        valid_typeof = {"undefined", "boolean", "number", "bigint", "string", "symbol", "function", "object"}
+        seen_switch_cases: Dict[str, int] = {}
+
+        for idx, raw_line in enumerate(lines):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("//") or stripped.startswith("*"):
+                continue
+            lineno = idx + 1
+
+            # --- LOGICAL BUGS ---
+
+            # 1. Assignment inside if/while condition: if (x = 5)
+            assign_cond = re.search(r'\b(if|while)\s*\(\s*([a-zA-Z_$][\w$]*)\s*=\s*([^=][^)]*)\)', stripped)
+            if assign_cond and "!=" not in assign_cond.group(0) and "==" not in assign_cond.group(0):
+                fixed = stripped.replace(f"{assign_cond.group(2)} = ", f"{assign_cond.group(2)} === ", 1)
+                if fixed == stripped:
+                    fixed = re.sub(r'(\b(?:if|while)\s*\(\s*[a-zA-Z_$][\w$]*)\s*=\s*', r'\1 === ', stripped, count=1)
+                add_finding(
+                    "js_assign_in_cond",
+                    f"Assignment Instead of Comparison in `{assign_cond.group(1)}`",
+                    lineno,
+                    "HIGH",
+                    "Logic Bug",
+                    f"`{assign_cond.group(0)}` assigns `{assign_cond.group(3).strip()}` instead of comparing, which almost always breaks branch logic.",
+                    stripped,
+                    fixed,
+                    "Use strict equality (`===`) instead of single `=` inside conditions.",
+                )
+
+            # 2. Direct NaN comparison (x === NaN / x == NaN / x !== NaN)
+            nan_cmp = re.search(r'([a-zA-Z_$][\w$.]*)\s*(===|==|!==|!=)\s*NaN\b', stripped)
+            if nan_cmp:
+                var = nan_cmp.group(1)
+                op = nan_cmp.group(2)
+                repl = f"!Number.isNaN({var})" if op.startswith("!") else f"Number.isNaN({var})"
+                fixed = stripped.replace(nan_cmp.group(0), repl)
+                add_finding(
+                    "js_nan_compare",
+                    f"Broken `NaN` Comparison (`{nan_cmp.group(0)}`)",
+                    lineno,
+                    "HIGH",
+                    "Logic Bug",
+                    f"`{nan_cmp.group(0)}` is always `{'true' if op.startswith('!') else 'false'}` in JavaScript because `NaN !== NaN`.",
+                    stripped,
+                    fixed,
+                    f"Use `{repl}` instead of comparing directly to `NaN`.",
+                )
+
+            # 3. Self-comparison (x === x, x !== x, x == x)
+            self_cmp = re.search(r'\b([a-zA-Z_$][\w$]*)\s*(===|!==|==|!=)\s*\1\b', stripped)
+            if self_cmp:
+                add_finding(
+                    "js_self_compare",
+                    f"Redundant Self-Comparison `{self_cmp.group(0)}`",
+                    lineno,
+                    "HIGH",
+                    "Logic Bug",
+                    f"`{self_cmp.group(0)}` compares `{self_cmp.group(1)}` to itself — likely a typo in one variable name.",
+                    stripped,
+                    f"// Check variable names: {stripped}",
+                    "Compare against the intended second variable.",
+                )
+
+            # 4. Invalid typeof string comparison
+            typeof_match = re.search(r'typeof\s+[^\s=!)]+\s*(?:===|==|!==|!=)\s*[\'"]([^\'"]+)[\'"]', stripped)
+            if typeof_match and typeof_match.group(1) not in valid_typeof:
+                bad_type = typeof_match.group(1)
+                add_finding(
+                    "js_bad_typeof",
+                    f"Invalid `typeof` Comparison (`\"{bad_type}\"`)",
+                    lineno,
+                    "HIGH",
+                    "Logic Bug",
+                    f"`typeof` can never return `\"{bad_type}\"`, so this check is always false/true.",
+                    stripped,
+                    f"// Valid typeof strings: {', '.join(sorted(valid_typeof))}",
+                    "Fix the `typeof` string literal (or use `Array.isArray(x)` / `x === null`).",
+                )
+
+            # 5. Off-by-one loop: i <= arr.length
+            off_by_one = re.search(r'for\s*\([^;]*;\s*([a-zA-Z_$][\w$]*)\s*<=\s*([a-zA-Z_$][\w$.]*\.length)\s*;', stripped)
+            if off_by_one:
+                fixed = stripped.replace("<=", "<", 1)
+                add_finding(
+                    "js_off_by_one",
+                    f"Off-by-One Loop Bound (`<= {off_by_one.group(2)}`)",
+                    lineno,
+                    "HIGH",
+                    "Logic Bug",
+                    f"Looping with `<= {off_by_one.group(2)}` runs one iteration past the last array index (`undefined`).",
+                    stripped,
+                    fixed,
+                    f"Change `<= {off_by_one.group(2)}` to `< {off_by_one.group(2)}`.",
+                )
+
+            # 6. Unreachable code right after single-line return/throw/break/continue
+            if re.match(r'^(return\b[^;]*;|throw\b[^;]*;|break;|continue;)\s*$', stripped):
+                if idx + 1 < len(lines):
+                    nxt = lines[idx + 1].strip()
+                    nxt_indent = len(lines[idx + 1]) - len(lines[idx + 1].lstrip())
+                    cur_indent = len(raw_line) - len(raw_line.lstrip())
+                    if (
+                        nxt
+                        and nxt_indent == cur_indent
+                        and not nxt.startswith(("}", "//", "/*", "*", "case ", "default:", "else", "catch", "finally"))
+                    ):
+                        add_finding(
+                            "js_unreachable",
+                            f"Unreachable Code After `{stripped.split()[0].rstrip(';')}`",
+                            lineno + 1,
+                            "HIGH",
+                            "Logic Bug",
+                            f"Line {lineno + 1} (`{nxt[:60]}`) cannot execute because line {lineno} unconditionally exits this block.",
+                            nxt,
+                            "// Remove dead statement or move it above the return/throw/break",
+                            "Reorder control flow or remove the unreachable line.",
+                        )
+
+            # 7. Duplicate switch case
+            if stripped.startswith("switch"):
+                seen_switch_cases = {}
+            case_match = re.match(r'^case\s+([^:]+):', stripped)
+            if case_match:
+                val = case_match.group(1).strip()
+                if val in seen_switch_cases:
+                    add_finding(
+                        "js_dup_case",
+                        f"Duplicate `switch` Case `{val}`",
+                        lineno,
+                        "HIGH",
+                        "Logic Bug",
+                        f"`case {val}:` on line {lineno} duplicates line {seen_switch_cases[val]}, making this branch unreachable.",
+                        stripped,
+                        f"// Remove or update duplicate case `{val}`",
+                        "Ensure every `case` label in a `switch` statement is unique.",
+                    )
+                else:
+                    seen_switch_cases[val] = lineno
+
+            # 8. Literal division by zero
+            if re.search(r'(?<![/\w])/\s*0(?![.\d])', stripped) and not stripped.startswith(("http", "import ", "export ")):
+                if "//" not in stripped.split("/ 0")[0] and "/*" not in stripped:
+                    add_finding(
+                        "js_div_zero",
+                        "Division by Zero Literal",
+                        lineno,
+                        "HIGH",
+                        "Logic Bug",
+                        f"Line {lineno} appears to divide by `0`, yielding `Infinity` or `NaN`.",
+                        stripped,
+                        f"// Guard against zero divisor: {stripped}",
+                        "Verify the divisor is non-zero before dividing.",
+                    )
+
+            # --- SECURITY / CODE QUALITY ---
+            if re.search(r'\beval\s*\(', stripped) or re.search(r'\bnew\s+Function\s*\(', stripped):
+                add_finding(
+                    "js_eval",
+                    "Unsafe Dynamic Code Execution (`eval` / `new Function`)",
+                    lineno,
+                    "HIGH",
+                    "Security Vulnerability",
+                    "Dynamic code evaluation allows arbitrary JavaScript execution.",
+                    stripped,
+                    "// Replace eval() with JSON.parse() or explicit logic",
+                    "Avoid `eval()` and `new Function()`.",
+                )
+
+            if "dangerouslySetInnerHTML" in stripped or re.search(r'\.innerHTML\s*=', stripped):
+                add_finding(
+                    "js_xss",
+                    f"Potential XSS Sink in `{os.path.basename(filepath)}`",
+                    lineno,
+                    "HIGH",
+                    "Security Vulnerability",
+                    "Direct HTML injection can lead to Cross-Site Scripting if input is unsanitized.",
+                    stripped,
+                    "// Use textContent or sanitize with DOMPurify",
+                    "Use standard JSX escaping or sanitize HTML via DOMPurify.",
+                )
+
+            if is_jsx and ".map(" in stripped:
+                window = "\n".join(lines[idx:min(idx + 5, len(lines))])
+                tag_match = re.search(r'<(div|li|span|tr|option|article|section)\b([^>]*)>', window)
+                if tag_match and "key=" not in window:
+                    fixed = re.sub(r'<([a-zA-Z0-9]+)\b', r'<\1 key={item.id ?? index}', stripped, count=1)
+                    add_finding(
+                        "missing_key",
+                        f"Missing React `key` Prop in `{os.path.basename(filepath)}`",
+                        lineno,
+                        "LOW",
+                        "Code Smell",
+                        "List element rendered via `.map()` appears to be missing a `key` prop.",
+                        stripped,
+                        fixed,
+                        "Add a stable unique `key` prop to the outermost element inside `.map()`.",
+                    )
+
+            if re.search(r'catch\s*(?:\([^)]*\))?\s*\{\s*\}', stripped):
+                add_finding(
+                    "empty_catch",
+                    f"Empty `catch` Block in `{os.path.basename(filepath)}`",
+                    lineno,
+                    "LOW",
+                    "Code Smell",
+                    "Empty `catch` block silently swallows runtime errors.",
+                    stripped,
+                    re.sub(r'\{\s*\}', '{ console.error("Unhandled error"); }', stripped),
+                    "Log the error or handle failure explicitly.",
+                )
+
+        return findings
+
+    def _audit_file_with_llm(self, filepath: str, content: str, language: str, lines: List[str]) -> List[dict]:
+        """Uses configured LLM (Gemini / Groq / OpenAI / Ollama) to catch deep logical & algorithmic bugs."""
+        numbered = "\n".join(f"{i+1}: {line}" for i, line in enumerate(lines[:350]))
+        system_instruction = (
+            "You are a senior compiler engineer and code reviewer specializing in LOGICAL bugs, "
+            "SYNTACTICAL errors, wrong algorithms, edge-case bugs, off-by-one mistakes, inverted conditions, "
+            "state bugs, and security flaws. Do NOT report minor style nitpicks or generic advice. "
+            "Only report real bugs actually present in the provided numbered source code.\n"
+            "Return ONLY valid JSON matching this schema:\n"
+            '{"bugs": [{"line_number": 1, "severity": "HIGH|MEDIUM|LOW", '
+            '"category": "Logic Bug|Syntax Error|Runtime Exception|Security Vulnerability", '
+            '"title": "<short specific title>", '
+            '"description": "<exact logical/syntactical flaw referencing actual code>", '
+            '"buggy_code": "<exact line(s) from file>", '
+            '"suggested_fix": "<corrected code>", '
+            '"explanation": "<why the fix resolves the logic/syntax bug>"}]}'
+        )
+        prompt = f"File: {filepath}\nLanguage: {language}\n\n{numbered}"
+        result = self._query_llm_json(system_instruction, prompt)
+        if not result or not isinstance(result.get("bugs"), list):
+            return []
+
+        parsed = []
+        for item in result["bugs"][:10]:
+            if not isinstance(item, dict) or not item.get("title"):
+                continue
+            lineno = int(item.get("line_number") or 1)
+            lineno = max(1, min(lineno, max(1, len(lines))))
+            buggy = str(item.get("buggy_code") or (lines[lineno - 1].strip() if lines else ""))
+            fixed = str(item.get("suggested_fix") or "")
+            sev = str(item.get("severity") or "MEDIUM").upper()
+            if sev not in ("HIGH", "MEDIUM", "LOW"):
+                sev = "MEDIUM"
+            cat = str(item.get("category") or "Logic Bug")
+            parsed.append({
+                "title": str(item["title"]),
+                "file": filepath,
+                "line_number": lineno,
+                "severity": sev,
+                "category": cat,
+                "description": str(item.get("description") or ""),
+                "buggy_code": buggy,
+                "suggested_fix": fixed,
+                "explanation": str(item.get("explanation") or ""),
+                "diff": self._generate_diff(buggy, fixed) if fixed else "",
+                "language": language,
+                "source": "ai",
+            })
+        return parsed
+
+    def _audit_single_content(self, filepath: str, content: str, language: str, *, use_llm: bool = False) -> Tuple[List[dict], str]:
+        """Runs syntax, logic, security, and optional LLM checks on one file."""
+        lines = content.splitlines()
+        findings: List[dict] = []
+
+        if language == "python" or filepath.endswith(".py"):
+            findings.extend(self._audit_python_ast(filepath, content, lines, check_syntax=True))
+        elif language in ("javascript", "typescript") or filepath.endswith((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")):
+            findings.extend(self._audit_javascript_file(filepath, content, lines, check_syntax=True))
+        elif language == "json" or filepath.endswith(".json"):
+            try:
+                json.loads(content)
+            except json.JSONDecodeError as exc:
+                lineno = exc.lineno or 1
+                buggy = lines[lineno - 1].strip() if 1 <= lineno <= len(lines) else ""
+                findings.append({
+                    "title": f"JSON Syntax Error: {exc.msg}",
+                    "file": filepath,
+                    "line_number": lineno,
+                    "severity": "HIGH",
+                    "category": "Syntax Error",
+                    "description": f"Invalid JSON at line {lineno}, column {exc.colno}: {exc.msg}.",
+                    "buggy_code": buggy,
+                    "suggested_fix": f"// Fix JSON syntax near line {lineno}: {exc.msg}",
+                    "explanation": exc.msg,
+                    "diff": "",
+                    "language": "json",
+                })
+
+        # Cross-language: hardcoded secrets & SQL injection
+        secret_pattern = re.compile(
+            r'\b(api_key|apikey|secret_key|aws_secret_access_key|private_key|auth_token|password)\b\s*[:=]\s*([\'"])([^\'"]+)\2',
+            re.IGNORECASE,
+        )
+        sql_call_pattern = re.compile(
+            r'(execute|raw|query)\s*\(\s*(?:f[\'"]|[\'"].*(?:select|insert|update|delete).*[\'"]\s*(?:\+|%|.format))',
+            re.IGNORECASE,
+        )
+        is_py = language == "python" or filepath.endswith(".py")
+
+        if language in ("python", "javascript", "typescript", "go", "java", "php", "ruby", "csharp"):
+            for idx, raw_line in enumerate(lines):
+                stripped = raw_line.strip()
+                if stripped.startswith(("#", "//", "*")):
+                    continue
+                if "os.getenv" in stripped or "os.environ" in stripped or "process.env" in stripped:
+                    continue
+                m = secret_pattern.search(stripped)
+                if m and not self._is_placeholder_secret(m.group(3)):
+                    env_name = m.group(1).upper()
+                    fix = (
+                        stripped.replace(f"{m.group(2)}{m.group(3)}{m.group(2)}", f'os.getenv("{env_name}")')
+                        if is_py
+                        else stripped.replace(f"{m.group(2)}{m.group(3)}{m.group(2)}", f"process.env.{env_name}")
+                    )
+                    findings.append({
+                        "title": f"Hardcoded Credential (`{m.group(1)}`)",
                         "file": filepath,
                         "line_number": idx + 1,
                         "severity": "HIGH",
                         "category": "Security Vulnerability",
-                        "description": "Running `subprocess` with `shell=True` can permit arbitrary shell command execution if input contains metacharacters.",
-                        "buggy_code": buggy,
-                        "suggested_fix": fixed,
-                        "explanation": "Pass command arguments as a list of strings with `shell=False` to prevent shell injection.",
-                        "diff": self._generate_diff(buggy, fixed),
-                        "language": "python"
+                        "description": f"Potential hardcoded secret assigned to `{m.group(1)}` in `{filepath}`.",
+                        "buggy_code": stripped,
+                        "suggested_fix": fix,
+                        "explanation": f"Load `{m.group(1)}` from environment variable `{env_name}`.",
+                        "diff": self._generate_diff(stripped, fix),
+                        "language": language,
                     })
-                    bug_id_counter += 1
                     break
 
-            # 4. Division-by-Zero in Python files
-            if is_py:
-                for idx, line in enumerate(lines):
-                    if "/" in line and "len(" in line and "if " not in line:
-                        match = re.search(r'([a-zA-Z0-9_]+)\s*/\s*len\(([a-zA-Z0-9_]+)\)', line)
-                        if match:
-                            num = match.group(1)
-                            denom = match.group(2)
-                            buggy = line.strip()
-                            fixed = f"if not {denom}:\n    return 0.0\navg = {num} / len({denom})"
-                            bugs.append({
-                                "id": f"bug-{bug_id_counter}",
-                                "title": f"Division-by-Zero Risk in `{os.path.basename(filepath)}`",
-                                "file": filepath,
-                                "line_number": idx + 1,
-                                "severity": "MEDIUM",
-                                "category": "Runtime Exception",
-                                "description": f"Dividing by `len({denom})` without verifying if the collection is non-empty raises an unhandled ZeroDivisionError.",
-                                "buggy_code": buggy,
-                                "suggested_fix": fixed,
-                                "explanation": f"Add guard clause checking `if not {denom}: return 0.0` before performing division.",
-                                "diff": self._generate_diff(buggy, fixed),
-                                "language": "python"
-                            })
-                            bug_id_counter += 1
-                            break
+            for idx, raw_line in enumerate(lines):
+                stripped = raw_line.strip()
+                if stripped.startswith(("#", "//", "*")):
+                    continue
+                if sql_call_pattern.search(stripped):
+                    fix = (
+                        "# Use parameterized query placeholders\ncursor.execute('SELECT ... WHERE id = ?', (param,))"
+                        if is_py
+                        else "// Use parameterized query placeholders\ndb.query('SELECT ... WHERE id = $1', [param]);"
+                    )
+                    findings.append({
+                        "title": "Potential SQL Injection",
+                        "file": filepath,
+                        "line_number": idx + 1,
+                        "severity": "HIGH",
+                        "category": "Security Vulnerability",
+                        "description": f"Dynamic string interpolation/concatenation inside a SQL execution call in `{filepath}`.",
+                        "buggy_code": stripped,
+                        "suggested_fix": fix,
+                        "explanation": "Use parameterized queries to prevent SQL injection.",
+                        "diff": self._generate_diff(stripped, fix),
+                        "language": language,
+                    })
+                    break
 
-            # 5. Missing React Key prop in JSX/TSX
-            if is_js and (".map(" in content):
-                for idx, line in enumerate(lines):
-                    if ".map(" in line and ("<div" in line or "<li" in line or "<span" in line) and "key=" not in line:
-                        buggy = line.strip()
-                        fixed = re.sub(r'<([a-zA-Z0-9]+)', r'<\1 key={item.id || index}', buggy)
-                        bugs.append({
-                            "id": f"bug-{bug_id_counter}",
-                            "title": f"Missing React `key` Prop in List Render in `{os.path.basename(filepath)}`",
-                            "file": filepath,
-                            "line_number": idx + 1,
-                            "severity": "LOW",
-                            "category": "Code Smell",
-                            "description": "Rendering list elements without a unique `key` prop causes React Virtual DOM reconciliation issues and state loss.",
-                            "buggy_code": buggy,
-                            "suggested_fix": fixed,
-                            "explanation": "Add unique `key={item.id || index}` attribute to root list element.",
-                            "diff": self._generate_diff(buggy, fixed),
-                            "language": "javascript"
-                        })
-                        bug_id_counter += 1
-                        break
-
-            # 6. Unhandled Promise / Async fetch without try/catch in JS
-            if is_js and "fetch(" in content and "try {" not in content:
-                for idx, line in enumerate(lines):
-                    if "fetch(" in line and "await " in line:
-                        buggy = line.strip()
-                        var_match = re.search(r'const\s+([a-zA-Z0-9_]+)\s*=', buggy)
-                        var_name = var_match.group(1) if var_match else "res"
-                        fixed = f"try {{\n  {buggy}\n  if (!{var_name}.ok) throw new Error(`HTTP error ${{{var_name}.status}}`);\n}} catch (err) {{\n  console.error('API call failed:', err);\n}}"
-                        bugs.append({
-                            "id": f"bug-{bug_id_counter}",
-                            "title": f"Unhandled HTTP & Network Exception in `{os.path.basename(filepath)}`",
+        # Python division-by-len check
+        if is_py:
+            for idx, raw_line in enumerate(lines):
+                stripped = raw_line.strip()
+                if stripped.startswith("#"):
+                    continue
+                match = re.search(r'([a-zA-Z0-9_]+)\s*/\s*len\(([a-zA-Z0-9_]+)\)', stripped)
+                if match and f"if {match.group(2)}" not in stripped and f"if not {match.group(2)}" not in stripped:
+                    lookback = "\n".join(lines[max(0, idx - 4):idx])
+                    denom = match.group(2)
+                    if f"len({denom})" not in lookback and f"if {denom}" not in lookback and f"if not {denom}" not in lookback:
+                        findings.append({
+                            "title": f"Unchecked Division by `len({denom})`",
                             "file": filepath,
                             "line_number": idx + 1,
                             "severity": "MEDIUM",
-                            "category": "Runtime Exception",
-                            "description": "Asynchronous network requests without try/catch and response status checks lead to uncaught promise rejections.",
-                            "buggy_code": buggy,
-                            "suggested_fix": fixed,
-                            "explanation": "Wrap `fetch` in try/catch block and verify `res.ok` status.",
-                            "diff": self._generate_diff(buggy, fixed),
-                            "language": "javascript"
+                            "category": "Logic Bug",
+                            "description": f"Dividing by `len({denom})` without verifying `{denom}` is non-empty raises `ZeroDivisionError` on empty input.",
+                            "buggy_code": stripped,
+                            "suggested_fix": f"if not {denom}:\n    return 0\n{stripped}",
+                            "explanation": f"Guard with `if not {denom}:` before dividing.",
+                            "diff": self._generate_diff(stripped, f"if not {denom}:\n    return 0\n{stripped}"),
+                            "language": "python",
                         })
-                        bug_id_counter += 1
                         break
 
-        # Fallback / Baseline Architecture Auditing if repo has few files or clean baseline
-        if not bugs:
-            # Audit architecture best practices based on tech stack
-            if "Python" in tech_stack or any(f.endswith('.py') for f in all_files):
-                buggy = "def parse_data(items=[]):\n    # Mutable default argument\n    return [x for x in items]"
-                fixed = "def parse_data(items=None):\n    if items is None:\n        items = []\n    return [x for x in items]"
-                bugs.append({
-                    "id": f"bug-{bug_id_counter}",
-                    "title": "Mutable Default Argument Anti-Pattern",
-                    "file": "src/utils/parser.py",
-                    "line_number": 14,
-                    "severity": "MEDIUM",
-                    "category": "Runtime Exception",
-                    "description": "Using mutable default arguments (`items=[]`) retains state across function calls, creating subtle state leak bugs.",
-                    "buggy_code": buggy,
-                    "suggested_fix": fixed,
-                    "explanation": "Use `items=None` and initialize default empty list inside the function body.",
-                    "diff": self._generate_diff(buggy, fixed),
-                    "language": "python"
-                })
-                bug_id_counter += 1
+        engine = "ast+static"
+        if use_llm and content.strip():
+            ai_findings = self._audit_file_with_llm(filepath, content, language, lines)
+            if ai_findings:
+                engine = "ast+static+ai"
+                existing_keys = {(f["line_number"], f["category"]) for f in findings}
+                for af in ai_findings:
+                    if (af["line_number"], af["category"]) not in existing_keys:
+                        findings.append(af)
 
-            if "Node.js" in tech_stack or "React" in tech_stack or any(f.endswith(('.js', '.jsx', '.ts', '.tsx')) for f in all_files):
-                buggy = "async function loadUser(id) {\n  const res = await fetch('/api/user/' + id);\n  return await res.json();\n}"
-                fixed = "async function loadUser(id) {\n  try {\n    if (!id) throw new Error('User ID is required');\n    const res = await fetch('/api/user/' + id);\n    if (!res.ok) throw new Error(`HTTP ${res.status}`);\n    return await res.json();\n  } catch (err) {\n    console.error('Fetch failed:', err);\n    return null;\n  }\n}"
-                bugs.append({
-                    "id": f"bug-{bug_id_counter}",
-                    "title": "Uncaught Network & HTTP Status Error",
-                    "file": "src/services/api.js",
-                    "line_number": 22,
-                    "severity": "MEDIUM",
-                    "category": "Runtime Exception",
-                    "description": "Async API calls lack defensive status validation and try/catch error handling.",
-                    "buggy_code": buggy,
-                    "suggested_fix": fixed,
-                    "explanation": "Wrapped in try/catch with `res.ok` status validation.",
-                    "diff": self._generate_diff(buggy, fixed),
-                    "language": "javascript"
-                })
-                bug_id_counter += 1
+        return findings, engine
 
-        high_cnt = sum(1 for b in bugs if b["severity"] == "HIGH")
-        med_cnt = sum(1 for b in bugs if b["severity"] == "MEDIUM")
-        low_cnt = sum(1 for b in bugs if b["severity"] == "LOW")
+    def audit_single_file(self, code: str, filename: str = "scratch.py", language: str = "python") -> dict:
+        """Audits a single file open in the IDE (Syntax + Logic + Security + AI when available)."""
+        if not code or not code.strip():
+            return {
+                "status": "error",
+                "message": "Code editor is empty. Paste code or open a repository file to audit.",
+                "bugs": [],
+            }
+        detected_lang = language or self._detect_language(filename)
+        findings, engine = self._audit_single_content(filename, code, detected_lang, use_llm=True)
+        for idx, b in enumerate(findings, start=1):
+            b["id"] = f"file-bug-{idx}"
+
+        category_counts: Dict[str, int] = {}
+        for b in findings:
+            cat = b.get("category", "Other")
+            category_counts[cat] = category_counts.get(cat, 0) + 1
+
+        return {
+            "status": "success",
+            "filename": filename,
+            "language": detected_lang,
+            "engine": engine,
+            "syntax_ok": not any(b["category"] == "Syntax Error" for b in findings),
+            "total_bugs": len(findings),
+            "high_count": sum(1 for b in findings if b["severity"] == "HIGH"),
+            "medium_count": sum(1 for b in findings if b["severity"] == "MEDIUM"),
+            "low_count": sum(1 for b in findings if b["severity"] == "LOW"),
+            "category_counts": category_counts,
+            "bugs": findings,
+        }
+
+    def scan_repo_bugs(self, github_url: str) -> dict:
+        """
+        Audits a chosen GitHub repository for real Syntax Errors, Logic Bugs,
+        Runtime Exceptions, and Security Vulnerabilities across its actual files.
+        Never returns pre-coded or placeholder bugs.
+        """
+        cleaned_url = (github_url or "").strip()
+        if not cleaned_url:
+            return {
+                "status": "error",
+                "message": "Please enter a valid GitHub repository URL.",
+                "bugs": [],
+                "files_scanned": [],
+            }
+
+        analyzer = GitHubAnalyzer(github_token=settings.github_token)
+        try:
+            owner, repo = analyzer.extract_repo_info(cleaned_url)
+            repo_metadata = analyzer._get_repo_metadata(owner, repo)
+            default_branch = repo_metadata.get("default_branch", "main")
+            file_tree = analyzer._get_file_tree(owner, repo, branch=default_branch)
+            code_files = analyzer.fetch_code_files_for_audit(
+                owner, repo, file_tree, branch=default_branch, max_files=40
+            )
+        except Exception as e:
+            return {
+                "status": "error",
+                "message": f"Could not analyze repository '{cleaned_url}': {str(e)}",
+                "bugs": [],
+                "files_scanned": [],
+            }
+
+        repo_name = f"{owner}/{repo_metadata.get('name', repo)}"
+        bugs: List[dict] = []
+        bug_id_counter = 1
+
+        for filepath, content in code_files.items():
+            if not content or not isinstance(content, str):
+                continue
+            lang = self._detect_language(filepath)
+            file_findings, _ = self._audit_single_content(filepath, content, lang, use_llm=False)
+            for finding in file_findings:
+                finding["id"] = f"bug-{bug_id_counter}"
+                bug_id_counter += 1
+                bugs.append(finding)
+                if len(bugs) >= 50:
+                    break
+            if len(bugs) >= 50:
+                break
+
+        # Sort: Syntax Error & Logic Bug first, then HIGH -> MEDIUM -> LOW
+        sev_order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+        cat_order = {"Syntax Error": 0, "Logic Bug": 1, "Security Vulnerability": 2, "Runtime Exception": 3, "Reliability": 4, "Code Smell": 5}
+        bugs.sort(key=lambda b: (cat_order.get(b["category"], 9), sev_order.get(b["severity"], 9), b["file"], b["line_number"]))
+
+        category_counts: Dict[str, int] = {}
+        for b in bugs:
+            cat = b.get("category", "Other")
+            category_counts[cat] = category_counts.get(cat, 0) + 1
 
         return {
             "status": "success",
             "repo_name": repo_name,
-            "github_url": github_url,
+            "github_url": cleaned_url,
+            "branch": default_branch,
+            "files_scanned": list(code_files.keys()),
+            "files_scanned_count": len(code_files),
             "total_bugs": len(bugs),
-            "high_count": high_cnt,
-            "medium_count": med_cnt,
-            "low_count": low_cnt,
-            "bugs": bugs
+            "high_count": sum(1 for b in bugs if b["severity"] == "HIGH"),
+            "medium_count": sum(1 for b in bugs if b["severity"] == "MEDIUM"),
+            "low_count": sum(1 for b in bugs if b["severity"] == "LOW"),
+            "category_counts": category_counts,
+            "bugs": bugs,
         }
 
     # -------------------------------------------------------------------------

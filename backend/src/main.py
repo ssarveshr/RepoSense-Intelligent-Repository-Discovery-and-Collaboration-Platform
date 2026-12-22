@@ -378,6 +378,7 @@ class CodeModifyRequest(BaseModel):
     prompt: str = ""
     action: str = "refactor"
     language: str = "python"
+    filename: str = ""
 
 class CodeExplainRequest(BaseModel):
     code: str
@@ -385,6 +386,26 @@ class CodeExplainRequest(BaseModel):
 
 class RepoScanRequest(BaseModel):
     github_url: str
+
+class RepoFileRequest(BaseModel):
+    github_url: str
+    path: str
+    branch: str | None = None
+
+class FileAuditRequest(BaseModel):
+    code: str
+    filename: str = "scratch.py"
+    language: str = "python"
+
+class WorkspaceFileWriteRequest(BaseModel):
+    session_id: str = "default"
+    path: str
+    content: str = ""
+
+class TerminalExecRequest(BaseModel):
+    session_id: str = "default"
+    command: str
+    cwd: str | None = None
 
 @app.post("/api/agent/run")
 async def run_agent_code(request: CodeRunRequest):
@@ -396,9 +417,15 @@ async def run_agent_code(request: CodeRunRequest):
 @app.post("/api/agent/modify")
 async def modify_agent_code(request: CodeModifyRequest):
     """
-    AI Agent endpoint for code modifications, refactorings, bug fixes, optimization, and diff patch generation.
+    AI Agent endpoint for file-aware code modifications, bug fixes, diff generation, and post-edit bug auditing.
     """
-    return agent_service.modify_code(request.code, request.prompt, request.action, request.language)
+    return agent_service.modify_code(
+        request.code,
+        request.prompt,
+        request.action,
+        request.language,
+        filename=request.filename,
+    )
 
 @app.post("/api/agent/explain")
 async def explain_agent_code(request: CodeExplainRequest):
@@ -410,9 +437,34 @@ async def explain_agent_code(request: CodeExplainRequest):
 @app.post("/api/agent/scan-repo")
 async def scan_repository_bugs(request: RepoScanRequest):
     """
-    AI Agent endpoint to audit any chosen repository for bugs, security vulnerabilities, and generate fix patches.
+    AI Agent endpoint to audit any chosen repository for logical, syntactical, runtime, and security bugs.
     """
     return agent_service.scan_repo_bugs(request.github_url)
+
+@app.post("/api/agent/repo-tree")
+async def get_agent_repo_tree(request: RepoScanRequest):
+    """Returns the real file tree of a GitHub repository for the IDE file explorer."""
+    return agent_service.get_repo_tree(request.github_url)
+
+@app.post("/api/agent/repo-file")
+async def get_agent_repo_file(request: RepoFileRequest):
+    """Fetches a real source file from a GitHub repository for editing and auditing."""
+    return agent_service.get_repo_file(request.github_url, request.path, request.branch)
+
+@app.post("/api/agent/audit-file")
+async def audit_agent_file(request: FileAuditRequest):
+    """Audits a single open code file for syntax errors, logic bugs, runtime issues, and security vulnerabilities."""
+    return agent_service.audit_single_file(request.code, request.filename, request.language)
+
+@app.post("/api/agent/workspace/write")
+async def write_agent_workspace_file(request: WorkspaceFileWriteRequest):
+    """Writes an IDE buffer to the session workspace directory so terminal commands run against it."""
+    return agent_service.sync_workspace_file(request.session_id, request.path, request.content)
+
+@app.post("/api/agent/terminal/exec")
+async def exec_agent_terminal_command(request: TerminalExecRequest):
+    """Executes a shell command in the IDE session workspace directory."""
+    return agent_service.exec_terminal_command(request.session_id, request.command, request.cwd)
 
 
 
