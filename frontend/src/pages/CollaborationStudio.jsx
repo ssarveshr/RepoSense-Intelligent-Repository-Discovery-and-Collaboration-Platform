@@ -1,5 +1,6 @@
 import { useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { createPortal } from 'react-dom';
 import { ProfileAuthContext } from '../providers/profileAuthContext.js';
 import { createMeeting, endMeeting, listMeetings } from '../services/meetingApi.js';
 import {
@@ -1528,26 +1529,61 @@ export default function CollaborationStudio() {
         </div>
       )}
 
-      {showInviteSummaryModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="bg-white dark:bg-gray-900 rounded-2xl p-6 w-full max-w-lg shadow-lg border border-gray-200 dark:border-gray-800">
-            <h3 className="text-xl font-bold text-gray-900 dark:text-white mb-2">Invitation Summary</h3>
-            <p className="text-sm text-gray-500 dark:text-gray-400 mb-4">
+      {showInviteSummaryModal && createPortal(
+        <div
+          className="fixed inset-0 z-[1000] flex min-h-[100dvh] items-center justify-center overflow-y-auto bg-black/60 p-4 sm:p-6"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !busy) {
+              setShowInviteSummaryModal(false);
+            }
+          }}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="invite-summary-title"
+            className="my-auto w-full max-w-xl max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain rounded-2xl border border-gray-200 bg-white p-5 shadow-2xl dark:border-gray-800 dark:bg-gray-900 sm:p-7"
+          >
+            <h3 id="invite-summary-title" className="mb-2 text-xl font-bold text-gray-900 dark:text-white sm:text-2xl">
+              Invitation Summary
+            </h3>
+            <p className="mb-5 text-sm leading-6 text-gray-500 dark:text-gray-400">
               Review who will receive RepoSense meeting invitations before sending.
             </p>
-            <ul className="space-y-2 text-sm mb-6">
-              <li className="flex justify-between"><span>Collaborators</span><span className="font-bold">{invitePreview.total}</span></li>
-              <li className="flex justify-between"><span>Valid email addresses</span><span className="font-bold text-emerald-600">{invitePreview.validEmail}</span></li>
-              <li className="flex justify-between"><span>Email unavailable</span><span className="font-bold text-amber-600">{invitePreview.emailUnavailable}</span></li>
-              <li className="flex justify-between"><span>Host skipped</span><span className="font-bold">{invitePreview.skippedHost}</span></li>
-              <li className="flex justify-between"><span>Duplicates skipped</span><span className="font-bold">{invitePreview.skippedDuplicate}</span></li>
-              <li className="flex justify-between border-t border-gray-200 dark:border-gray-700 pt-2"><span>Will send</span><span className="font-bold text-blue-600">{invitePreview.willSend}</span></li>
+
+            <ul className="mb-6 space-y-3 text-sm">
+              <li className="flex items-center justify-between gap-4">
+                <span className="text-gray-700 dark:text-gray-300">Collaborators</span>
+                <span className="shrink-0 font-bold tabular-nums text-gray-900 dark:text-white">{invitePreview.total}</span>
+              </li>
+              <li className="flex items-center justify-between gap-4">
+                <span className="text-gray-700 dark:text-gray-300">Valid email addresses</span>
+                <span className="shrink-0 font-bold tabular-nums text-emerald-600 dark:text-emerald-400">{invitePreview.validEmail}</span>
+              </li>
+              <li className="flex items-center justify-between gap-4">
+                <span className="text-gray-700 dark:text-gray-300">Email unavailable</span>
+                <span className="shrink-0 font-bold tabular-nums text-amber-600 dark:text-amber-400">{invitePreview.emailUnavailable}</span>
+              </li>
+              <li className="flex items-center justify-between gap-4">
+                <span className="text-gray-700 dark:text-gray-300">Host skipped</span>
+                <span className="shrink-0 font-bold tabular-nums text-gray-900 dark:text-white">{invitePreview.skippedHost}</span>
+              </li>
+              <li className="flex items-center justify-between gap-4">
+                <span className="text-gray-700 dark:text-gray-300">Duplicates skipped</span>
+                <span className="shrink-0 font-bold tabular-nums text-gray-900 dark:text-white">{invitePreview.skippedDuplicate}</span>
+              </li>
+              <li className="flex items-center justify-between gap-4 border-t border-gray-200 pt-3 dark:border-gray-700">
+                <span className="font-semibold text-gray-900 dark:text-white">Will send</span>
+                <span className="shrink-0 font-bold tabular-nums text-blue-600 dark:text-blue-400">{invitePreview.willSend}</span>
+              </li>
             </ul>
-            <div className="flex gap-3">
+
+            <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
               <button
                 type="button"
                 onClick={() => setShowInviteSummaryModal(false)}
-                className="flex-1 py-2.5 rounded-xl bg-gray-200 dark:bg-gray-800 font-semibold text-sm"
+                disabled={busy}
+                className="min-h-11 w-full rounded-xl bg-gray-100 px-5 py-2.5 text-sm font-semibold text-gray-800 transition-colors hover:bg-gray-200 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-gray-800 dark:text-gray-100 dark:hover:bg-gray-700 sm:w-auto sm:min-w-32"
               >
                 Cancel
               </button>
@@ -1555,13 +1591,14 @@ export default function CollaborationStudio() {
                 type="button"
                 onClick={handleHostAndBroadcast}
                 disabled={busy}
-                className="flex-1 py-2.5 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 text-white font-bold text-sm disabled:opacity-50"
+                className="min-h-11 w-full rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 px-5 py-2.5 text-sm font-bold text-white shadow-sm transition-colors hover:from-blue-700 hover:to-indigo-700 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto sm:min-w-56"
               >
                 {busy ? 'Working…' : 'Send All Invitations'}
               </button>
             </div>
-          </div>
-        </div>
+          </section>
+        </div>,
+        document.body,
       )}
 
       {/* Add email modal */}
