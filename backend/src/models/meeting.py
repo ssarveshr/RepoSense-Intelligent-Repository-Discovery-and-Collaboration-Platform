@@ -1,94 +1,214 @@
-from datetime import datetime, timezone
-from enum import Enum
+
+import enum
 import hashlib
-import random
 import secrets
 import string
 import uuid
-from typing import Optional, List
+from datetime import datetime
+from typing import Optional
 
-from pydantic import BaseModel
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String
-from sqlalchemy.orm import relationship
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import DateTime, ForeignKey, Integer, String, func
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.db import Base
 
 
-class MeetingStatus(str, Enum):
+class MeetingStatus(str, enum.Enum):
     scheduled = "scheduled"
     active = "active"
     ended = "ended"
 
 
-class ParticipantRole(str, Enum):
+class ParticipantRole(str, enum.Enum):
     host = "host"
+    co_host = "co_host"
     participant = "participant"
 
 
-def generate_short_code() -> str:
-    chars = string.ascii_uppercase + string.digits
-    return "".join(random.choices(chars, k=8))
+def _generate_short_code() -> str:
+    """Generate a human-readable RepoSense Meeting ID."""
+    alphabet = string.ascii_uppercase + string.digits
+    for char in "O0I1":
+        alphabet = alphabet.replace(char, "")
+    segment = "".join(secrets.choice(alphabet) for _ in range(6))
+    return f"RS-{segment}"
 
 
-def normalize_meeting_id_input(cleaned: str) -> str:
-    if not cleaned:
-        return ""
-    return cleaned.replace("-", "").strip().upper()
+def normalize_meeting_id_input(identifier: str) -> str:
+    """Normalize user-entered meeting IDs."""
+    cleaned = identifier.strip().upper().replace(" ", "")
+
+    if cleaned.startswith("RS-"):
+        return cleaned
+
+    if cleaned.startswith("RS") and len(cleaned) > 2:
+        return f"RS-{cleaned[2:].lstrip('-')}"
+
+    if len(cleaned.replace("-", "")) == 8 and "-" in cleaned:
+        return cleaned
+
+    if len(cleaned.replace("-", "")) == 8:
+        return f"{cleaned[:4]}-{cleaned[4:]}"
+
+    return cleaned
 
 
 def generate_participant_token() -> str:
-    return secrets.token_hex(32)
+    return secrets.token_urlsafe(32)
 
 
 def hash_participant_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def verify_participant_token(token: str | None, token_hash: str | None) -> bool:
+def verify_participant_token(
+    token: str | None,
+    token_hash: str | None,
+) -> bool:
     if not token or not token_hash:
         return False
     return hash_participant_token(token) == token_hash
 
 
-# SQLAlchemy ORM Models
 class Meeting(Base):
     __tablename__ = "meetings"
 
-    id = Column(String(64), primary_key=True, default=lambda: str(uuid.uuid4()))
-    short_code = Column(String(16), unique=True, index=True, default=generate_short_code)
-    title = Column(String(256), nullable=False)
-    host_display_name = Column(String(128), nullable=False)
-    host_clerk_user_id = Column(String(64), nullable=True, index=True)
-    passcode_hash = Column(String(256), nullable=True)
-    max_participants = Column(Integer, default=0)
-    status = Column(String(32), default=MeetingStatus.scheduled.value, index=True)
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
-    ended_at = Column(DateTime(timezone=True), nullable=True)
-    expires_at = Column(DateTime(timezone=True), nullable=True)
-    empty_since = Column(DateTime(timezone=True), nullable=True)
-    repository_owner = Column(String(128), nullable=True)
-    repository_name = Column(String(128), nullable=True)
-    repository_url = Column(String(512), nullable=True)
+    id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        default=lambda: str(uuid.uuid4()),
+    )
 
-    participants = relationship("Participant", back_populates="meeting", cascade="all, delete-orphan")
+    short_code: Mapped[str] = mapped_column(
+        String(32),
+        unique=True,
+        index=True,
+        default=_generate_short_code,
+    )
+
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    host_display_name: Mapped[str] = mapped_column(String(255), nullable=False)
+
+    host_clerk_user_id: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True
+    )
+
+    passcode_hash: Mapped[Optional[str]] = mapped_column(
+        String(255), nullable=True
+    )
+
+    status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=MeetingStatus.scheduled.value,
+    )
+
+    max_participants: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=datetime.utcnow,
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    ended_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    empty_since: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    repository_owner: Mapped[Optional[str]] = mapped_column(
+        String(255), nullable=True
+    )
+
+    repository_name: Mapped[Optional[str]] = mapped_column(
+        String(255), nullable=True
+    )
+
+    repository_url: Mapped[Optional[str]] = mapped_column(
+        String(2048), nullable=True
+    )
+
+    participants: Mapped[list["Participant"]] = relationship(
+        "Participant",
+        back_populates="meeting",
+        cascade="all, delete-orphan",
+    )
 
 
 class Participant(Base):
     __tablename__ = "participants"
 
-    id = Column(String(64), primary_key=True, default=lambda: str(uuid.uuid4()))
-    meeting_id = Column(String(64), ForeignKey("meetings.id"), nullable=False, index=True)
-    display_name = Column(String(128), nullable=False)
-    role = Column(String(32), default=ParticipantRole.participant.value)
-    joined_at = Column(DateTime(timezone=True), nullable=True)
-    left_at = Column(DateTime(timezone=True), nullable=True)
-    leave_token_hash = Column(String(256), nullable=True)
+    id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        default=lambda: str(uuid.uuid4()),
+    )
 
-    meeting = relationship("Meeting", back_populates="participants")
+    meeting_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("meetings.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+    display_name: Mapped[str] = mapped_column(String(255), nullable=False)
+
+    role: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=ParticipantRole.participant.value,
+    )
+
+    joined_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    left_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    leave_token_hash: Mapped[Optional[str]] = mapped_column(
+        String(255), nullable=True
+    )
+
+    meeting: Mapped["Meeting"] = relationship(
+        "Meeting",
+        back_populates="participants",
+    )
 
 
-# Pydantic Response / Request Schemas
+class MeetingCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(..., min_length=1, max_length=255)
+    host_display_name: Optional[str] = Field(
+        default=None, min_length=1, max_length=255
+    )
+    passcode: Optional[str] = Field(
+        default=None, min_length=4, max_length=64
+    )
+    max_participants: int = Field(default=0, ge=0, le=100)
+    expires_at: Optional[datetime] = None
+    repository_owner: Optional[str] = None
+    repository_name: Optional[str] = None
+    repository_url: Optional[str] = None
+
+
 class ParticipantResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: str
     meeting_id: str
     display_name: str
@@ -96,104 +216,97 @@ class ParticipantResponse(BaseModel):
     joined_at: Optional[datetime] = None
     left_at: Optional[datetime] = None
 
-    class Config:
-        from_attributes = True
-
 
 class MeetingResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: str
     short_code: str
     title: str
     host_display_name: str
     host_clerk_user_id: Optional[str] = None
     status: str
+    max_participants: int
     created_at: datetime
-    ended_at: Optional[datetime] = None
     expires_at: Optional[datetime] = None
-    max_participants: int = 0
+    ended_at: Optional[datetime] = None
     repository_owner: Optional[str] = None
     repository_name: Optional[str] = None
     repository_url: Optional[str] = None
-    participants: List[ParticipantResponse] = []
-
-    class Config:
-        from_attributes = True
-
-
-class MeetingCreate(BaseModel):
-    title: str
-    host_display_name: Optional[str] = None
-    passcode: Optional[str] = None
-    max_participants: int = 0
-    expires_in_minutes: Optional[int] = None
-    repository_owner: Optional[str] = None
-    repository_name: Optional[str] = None
-    repository_url: Optional[str] = None
+    participants: list[ParticipantResponse] = Field(default_factory=list)
 
 
 class MeetingJoinRequest(BaseModel):
-    display_name: str
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str = Field(..., min_length=1, max_length=255)
     passcode: Optional[str] = None
 
 
 class MeetingJoinResponse(BaseModel):
+    token: str
+    livekit_url: str
+    room_name: str
     participant_id: str
-    meeting_id: str
-    livekit_token: str
-    livekit_url: Optional[str] = None
-    role: str
-    participant_token: Optional[str] = None
+    participant_token: str
+    is_host: bool = False
 
 
 class MeetingLeaveRequest(BaseModel):
     participant_id: str
-    participant_token: Optional[str] = None
+    participant_token: str
 
 
 class MeetingLeaveResponse(BaseModel):
-    participant_id: str
-    meeting_id: str
-    status: str = "left"
+    participant: ParticipantResponse
+    meeting_status: str
+    auto_ended: bool = False
 
 
 class MeetingPublicResolveResponse(BaseModel):
-    meeting_id: str
+    id: str
     short_code: str
     title: str
-    host_display_name: str
-    requires_passcode: bool = False
     status: str
+    passcode_required: bool = False
+    is_joinable: bool = True
 
 
 class MeetingRecipientInput(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     name: Optional[str] = None
     email: Optional[str] = None
-    login: Optional[str] = None
+    github_login: Optional[str] = None
+    github_user_id: Optional[str] = None
 
 
 class MeetingInvitationsRequest(BaseModel):
     host_name: str
     host_email: str
     repo_name: str
-    recipients: List[MeetingRecipientInput] = []
+    recipients: list[MeetingRecipientInput] = Field(default_factory=list)
     custom_message: Optional[str] = None
     external_meeting_url: Optional[str] = None
 
 
 class MeetingInvitationResultRecipient(BaseModel):
-    recipient_name: str
-    recipient_email: str
+    model_config = ConfigDict(extra="allow")
+
+    recipient_name: Optional[str] = None
+    recipient_email: Optional[str] = None
     status: str
     timestamp: Optional[str] = None
 
 
 class MeetingInvitationsResponse(BaseModel):
-    status: str
+    model_config = ConfigDict(extra="allow")
+
     meeting_id: str
     short_code: Optional[str] = None
-    total_sent: int = 0
-    recipients: List[MeetingInvitationResultRecipient] = []
-    broadcast_message: Optional[str] = None
+    recipients: list[MeetingInvitationResultRecipient] = Field(
+        default_factory=list
+    )
 
 
 class ProfileStatsResponse(BaseModel):
@@ -211,4 +324,4 @@ class ProfileActivityItem(BaseModel):
 
 
 class ProfileActivityResponse(BaseModel):
-    items: List[ProfileActivityItem] = []
+    items: list[ProfileActivityItem] = Field(default_factory=list)

@@ -26,18 +26,29 @@ class CodeAgentService:
         self.openai_api_key = os.getenv("OPENAI_API_KEY")
         self.timeout = int(os.getenv("OLLAMA_TIMEOUT", "60"))
         self._cached_ollama_model = None
+        self._ollama_alive = False
+        self._ollama_alive_at = 0.0
+        self._tree_cache: Dict[str, Tuple[float, dict]] = {}
+        self._file_cache: Dict[str, Tuple[float, dict]] = {}
         _WORKSPACES_ROOT.mkdir(parents=True, exist_ok=True)
 
     # -------------------------------------------------------------------------
     # LLM Connectivity & Health Probing
     # -------------------------------------------------------------------------
-    def _is_ollama_available(self) -> bool:
-        """Fast non-blocking probe (connect timeout 1.2s) to check if Ollama server is alive."""
+    def _is_ollama_available(self, force: bool = False) -> bool:
+        """Fast cached probe (15s TTL) to avoid repeated blocking /api/tags calls."""
+        now = time.time()
+        if not force and (now - self._ollama_alive_at) < 15.0:
+            return self._ollama_alive
+        alive = False
         try:
-            res = requests.get(f"{self.ollama_url}/api/tags", timeout=(1.2, 2.5))
-            return res.status_code == 200
+            res = requests.get(f"{self.ollama_url}/api/tags", timeout=(0.8, 1.8))
+            alive = res.status_code == 200
         except Exception:
-            return False
+            alive = False
+        self._ollama_alive = alive
+        self._ollama_alive_at = now
+        return alive
 
     def _detect_ollama_model(self) -> Optional[str]:
         """Detects installed models from local Ollama without freezing."""
@@ -141,7 +152,7 @@ class CodeAgentService:
         return None
 
     def _call_ollama(self, system_instruction: str, prompt: str) -> Optional[str]:
-        """Invokes local Ollama if running."""
+        """Invokes local Ollama with mmap + bounded context for speed and memory stability."""
         if not self._is_ollama_available():
             return None
         active_model = self._detect_ollama_model()
@@ -156,13 +167,21 @@ class CodeAgentService:
                     "model": active_model,
                     "prompt": full_prompt,
                     "stream": False,
-                    "format": "json"
+                    "format": "json",
+                    "options": {
+                        "temperature": 0.2,
+                        "num_ctx": 2048,
+                        "num_predict": 1024,
+                        "use_mmap": True,
+                    },
                 },
-                timeout=self.timeout
+                timeout=self.timeout,
             )
             if resp.status_code == 200:
                 return resp.json().get("response", "")
+            self._ollama_alive_at = 0.0
         except Exception as e:
+            self._ollama_alive_at = 0.0
             print(f"[WARN] Ollama generation failed: {e}")
         return None
 
@@ -178,8 +197,8 @@ class CodeAgentService:
         # 3. OpenAI
         if not raw and self.openai_api_key:
             raw = self._call_openai(system_instruction, prompt)
-        # 4. Local Ollama
-        if not raw and self._is_ollama_available():
+        # 4. Local Ollama (cached health check inside _call_ollama)
+        if not raw:
             raw = self._call_ollama(system_instruction, prompt)
 
         if raw:
@@ -368,6 +387,113 @@ class CodeAgentService:
             }
         except Exception as e:
             return {"status": "error", "message": str(e)}
+
+    def clone_repo_to_workspace(self, session_id: str, github_url: str, branch: Optional[str] = None) -> dict:
+        """Shallow-clones (or fast-forward pulls) a GitHub repository into the IDE session workspace."""
+        cleaned_url = (github_url or "").strip()
+        if not cleaned_url:
+            return {"status": "error", "message": "Repository URL is required."}
+
+        analyzer = GitHubAnalyzer(github_token=settings.github_token)
+        try:
+            owner, repo = analyzer.extract_repo_info(cleaned_url)
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
+
+        ws_dir = self._resolve_workspace_dir(session_id)
+        repo_dir = (ws_dir / repo).resolve()
+        if ws_dir not in repo_dir.parents:
+            return {"status": "error", "message": "Invalid repository directory."}
+
+        clone_url = f"https://github.com/{owner}/{repo}.git"
+        start = time.time()
+        try:
+            if (repo_dir / ".git").exists():
+                cmd = ["git", "pull", "--ff-only"]
+                proc = subprocess.run(cmd, cwd=str(repo_dir), capture_output=True, text=True, timeout=45)
+                action = "updated"
+            else:
+                cmd = ["git", "clone", "--depth", "1"]
+                if branch:
+                    cmd.extend(["--branch", branch])
+                cmd.extend([clone_url, str(repo_dir)])
+                proc = subprocess.run(cmd, cwd=str(ws_dir), capture_output=True, text=True, timeout=60)
+                action = "cloned"
+
+            if proc.returncode != 0:
+                return {
+                    "status": "error",
+                    "message": (proc.stderr or proc.stdout or "Git command failed.").strip(),
+                }
+        except subprocess.TimeoutExpired:
+            return {"status": "error", "message": "Repository clone timed out (60s limit)."}
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
+
+        duration_ms = round((time.time() - start) * 1000, 1)
+        return {
+            "status": "success",
+            "action": action,
+            "repo_name": f"{owner}/{repo}",
+            "workspace_path": str(repo_dir),
+            "cwd": str(repo_dir),
+            "duration_ms": duration_ms,
+        }
+
+    def delete_workspace_file(self, session_id: str, path: str) -> dict:
+        """Deletes a file inside the IDE session workspace safely."""
+        if not path or not path.strip():
+            return {"status": "error", "message": "File path is required."}
+        ws_dir = self._resolve_workspace_dir(session_id)
+        rel_clean = path.replace("\\", "/").lstrip("/")
+        if ".." in rel_clean.split("/"):
+            return {"status": "error", "message": "Invalid relative file path."}
+        target = (ws_dir / rel_clean).resolve()
+        if ws_dir not in target.parents:
+            return {"status": "error", "message": "File path escapes workspace."}
+        if not target.exists():
+            return {"status": "error", "message": f"File not found in workspace: {rel_clean}"}
+        try:
+            target.unlink()
+            return {"status": "success", "path": rel_clean}
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
+
+    def search_workspace(self, session_id: str, query: str, max_results: int = 50) -> dict:
+        """Fast case-insensitive text search across all files in the session workspace."""
+        q = (query or "").strip()
+        if not q:
+            return {"status": "success", "query": "", "matches": []}
+        ws_dir = self._resolve_workspace_dir(session_id)
+        q_lower = q.lower()
+        ignored_dirs = {".git", "node_modules", "__pycache__", "dist", "build", ".next", "venv", ".venv"}
+        binary_exts = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".pdf", ".zip", ".tar", ".exe", ".dll", ".pyc", ".db", ".sqlite"}
+        matches: List[dict] = []
+
+        for root, dirs, files in os.walk(ws_dir):
+            dirs[:] = [d for d in dirs if d not in ignored_dirs]
+            for fname in files:
+                if os.path.splitext(fname.lower())[1] in binary_exts:
+                    continue
+                fpath = Path(root) / fname
+                try:
+                    if fpath.stat().st_size > 200_000:
+                        continue
+                    rel = fpath.relative_to(ws_dir).as_posix()
+                    with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                        for lineno, line in enumerate(f, start=1):
+                            if q_lower in line.lower():
+                                matches.append({
+                                    "path": rel,
+                                    "line_number": lineno,
+                                    "line": line.strip()[:180],
+                                })
+                                if len(matches) >= max_results:
+                                    return {"status": "success", "query": q, "matches": matches, "truncated": True}
+                except Exception:
+                    continue
+
+        return {"status": "success", "query": q, "matches": matches, "truncated": False}
 
     def exec_terminal_command(self, session_id: str, command: str, cwd: Optional[str] = None) -> dict:
         """Executes a real shell command inside the IDE session workspace directory."""
@@ -1394,10 +1520,15 @@ class CodeAgentService:
         }.get(ext, "text")
 
     def get_repo_tree(self, github_url: str) -> dict:
-        """Returns the real file tree of a GitHub repository for the IDE Explorer."""
+        """Returns the real file tree of a GitHub repository (cached 5 min for speed)."""
         cleaned_url = (github_url or "").strip()
         if not cleaned_url:
             return {"status": "error", "message": "Please enter a valid GitHub repository URL.", "files": []}
+
+        cache_key = cleaned_url.rstrip("/").lower()
+        cached = self._tree_cache.get(cache_key)
+        if cached and (time.time() - cached[0]) < 300:
+            return cached[1]
 
         analyzer = GitHubAnalyzer(github_token=settings.github_token)
         try:
@@ -1427,7 +1558,7 @@ class CodeAgentService:
                 "language": self._detect_language(path),
             })
 
-        return {
+        result = {
             "status": "success",
             "repo_name": f"{owner}/{metadata.get('name', repo)}",
             "owner": owner,
@@ -1438,12 +1569,19 @@ class CodeAgentService:
             "stars": metadata.get("stars", 0),
             "files": files,
         }
+        self._tree_cache[cache_key] = (time.time(), result)
+        return result
 
     def get_repo_file(self, github_url: str, path: str, branch: Optional[str] = None) -> dict:
-        """Fetches real raw source content of a single file in a GitHub repository."""
+        """Fetches real raw source content of a single file (cached 5 min for speed)."""
         cleaned_url = (github_url or "").strip()
         if not cleaned_url or not path:
             return {"status": "error", "message": "Repository URL and file path are required."}
+
+        cache_key = f"{cleaned_url.rstrip('/').lower()}::{branch or ''}::{path}"
+        cached = self._file_cache.get(cache_key)
+        if cached and (time.time() - cached[0]) < 300:
+            return cached[1]
 
         analyzer = GitHubAnalyzer(github_token=settings.github_token)
         try:
@@ -1456,7 +1594,7 @@ class CodeAgentService:
         except Exception as e:
             return {"status": "error", "message": str(e)}
 
-        return {
+        result = {
             "status": "success",
             "path": path,
             "branch": target_branch,
@@ -1464,6 +1602,8 @@ class CodeAgentService:
             "line_count": len(content.splitlines()),
             "content": content,
         }
+        self._file_cache[cache_key] = (time.time(), result)
+        return result
 
     def _is_placeholder_secret(self, value: str) -> bool:
         v = value.strip().lower().strip("'\"")
@@ -2617,8 +2757,14 @@ class CodeAgentService:
 
         return findings, engine
 
-    def audit_single_file(self, code: str, filename: str = "scratch.py", language: str = "python") -> dict:
-        """Audits a single file open in the IDE (Syntax + Logic + Security + AI when available)."""
+    def audit_single_file(
+        self,
+        code: str,
+        filename: str = "scratch.py",
+        language: str = "python",
+        deep: bool = False,
+    ) -> dict:
+        """Audits a single open file (instant AST/syntax/logic/security; optional AI deep review)."""
         if not code or not code.strip():
             return {
                 "status": "error",
@@ -2626,7 +2772,7 @@ class CodeAgentService:
                 "bugs": [],
             }
         detected_lang = language or self._detect_language(filename)
-        findings, engine = self._audit_single_content(filename, code, detected_lang, use_llm=True)
+        findings, engine = self._audit_single_content(filename, code, detected_lang, use_llm=bool(deep))
         for idx, b in enumerate(findings, start=1):
             b["id"] = f"file-bug-{idx}"
 

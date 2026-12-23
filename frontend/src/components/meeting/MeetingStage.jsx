@@ -14,6 +14,7 @@ import {
   buildRemoteParticipantTiles,
   buildPanelParticipants,
   getActiveParticipantCount,
+  getCachedMediaStream,
   isActiveSpeaker,
   normalizeActiveSpeakerIdentities,
 } from './meetingParticipantUtils';
@@ -318,9 +319,11 @@ export default function MeetingStage({
   const localScreenPub = sessionRef.current?.room?.localParticipant?.getTrackPublication(
     Track.Source.ScreenShare,
   );
-  const localScreenStream = localScreenPub?.track?.mediaStreamTrack
-    ? new MediaStream([localScreenPub.track.mediaStreamTrack])
-    : null;
+  const localScreenTrack = localScreenPub?.track?.mediaStreamTrack ?? null;
+  const localScreenStream = useMemo(
+    () => getCachedMediaStream(localScreenTrack),
+    [localScreenTrack],
+  );
 
   const localIdentity = sessionRef.current?.room?.localParticipant?.identity;
   localIdentityRef.current = localIdentity;

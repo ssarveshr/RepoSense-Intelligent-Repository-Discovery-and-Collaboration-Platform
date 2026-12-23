@@ -1,8 +1,8 @@
-import { useEffect, useRef } from 'react';
+import { memo, useEffect, useRef } from 'react';
 import { MicOffIcon } from './MeetingIcons';
 import { meetAvatarGradient } from './meetTheme.js';
 
-export default function MeetingParticipantTile({
+function MeetingParticipantTile({
   label,
   stream,
   muted = false,
@@ -21,8 +21,10 @@ export default function MeetingParticipantTile({
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
-    video.srcObject = stream || null;
-    if (stream) {
+    if (video.srcObject !== (stream || null)) {
+      video.srcObject = stream || null;
+    }
+    if (stream && video.paused) {
       try {
         const playPromise = video.play();
         playPromise?.catch?.(() => {
@@ -89,3 +91,5 @@ export default function MeetingParticipantTile({
     </div>
   );
 }
+
+export default memo(MeetingParticipantTile);

@@ -44,14 +44,27 @@ export function getActiveParticipantCount(room) {
   return 1 + listRemoteParticipants(room).length;
 }
 
-function mediaStreamFromPublication(publication) {
-  const mediaTrack = publication?.track?.mediaStreamTrack;
+const MEDIA_STREAM_CACHE = new WeakMap();
+
+export function getCachedMediaStream(mediaTrack) {
   if (!mediaTrack) return null;
+  if (typeof mediaTrack === 'object' && MEDIA_STREAM_CACHE.has(mediaTrack)) {
+    return MEDIA_STREAM_CACHE.get(mediaTrack);
+  }
   try {
-    return new MediaStream([mediaTrack]);
+    const stream = new MediaStream([mediaTrack]);
+    if (typeof mediaTrack === 'object') {
+      MEDIA_STREAM_CACHE.set(mediaTrack, stream);
+    }
+    return stream;
   } catch {
     return null;
   }
+}
+
+function mediaStreamFromPublication(publication) {
+  const mediaTrack = publication?.track?.mediaStreamTrack;
+  return getCachedMediaStream(mediaTrack);
 }
 
 export function participantStream(participant, source) {

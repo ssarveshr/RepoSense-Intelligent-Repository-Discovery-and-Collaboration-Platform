@@ -1,18 +1,25 @@
 from contextlib import asynccontextmanager
 import asyncio
+import threading
+import time
+from typing import Optional
 
 from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
-
 from src.api.deps.rate_limit import limiter
 from src.api.routes.collaboration import router as collaboration_router
 from src.api.routes.github import router as github_router
 from src.api.routes.meetings import router as meetings_router
 from src.api.routes.profile import router as profile_router
-from src.config.settings import settings
+from src.config.settings import (
+    get_allowed_cors_origins,
+    normalize_cors_origin,
+    settings,
+    validate_production_configuration,
+)
 from src.db import init_db, async_session_factory
 from src.services.meeting_service import MeetingService
 from src.services.search_service import engine
@@ -38,6 +45,7 @@ async def _empty_meeting_cleanup_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    validate_production_configuration()
     await init_db()
     cleanup_task = asyncio.create_task(_empty_meeting_cleanup_loop())
     try:
@@ -58,19 +66,26 @@ app = FastAPI(
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
+class ConfigurableCORSMiddleware(CORSMiddleware):
+    """Allow origins from current env/.env instead of the import-time snapshot."""
+
+    def is_allowed_origin(self, origin: str) -> bool:
+        return normalize_cors_origin(origin) in set(get_allowed_cors_origins())
+
+
 # Enable CORS (Cross-Origin Resource Sharing)
 app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origins,
+    ConfigurableCORSMiddleware,
+    allow_origins=get_allowed_cors_origins(),
     allow_credentials=False,
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["Authorization", "Content-Type", "*"],
 )
 
 app.include_router(meetings_router)
 app.include_router(collaboration_router)
-app.include_router(github_router)
 app.include_router(profile_router)
+app.include_router(github_router)
 
 @app.get("/")
 async def health_check():
@@ -330,41 +345,107 @@ async def get_repository_issues(
 # Request model for GitHub summarization
 class GitHubSummarizeRequest(BaseModel):
     github_url: str
+    job_id: Optional[str] = None
+
+
+_SUMMARIZE_JOBS: dict[str, dict] = {}
+_SUMMARIZE_JOBS_LOCK = threading.Lock()
+
+
+def _set_summarize_progress(job_id: Optional[str], **updates) -> None:
+    if not job_id:
+        return
+    with _SUMMARIZE_JOBS_LOCK:
+        # Keep memory bounded if many jobs run over a long session.
+        if len(_SUMMARIZE_JOBS) > 100:
+            oldest_key = min(_SUMMARIZE_JOBS, key=lambda k: _SUMMARIZE_JOBS[k].get("updated_at", 0))
+            _SUMMARIZE_JOBS.pop(oldest_key, None)
+        entry = _SUMMARIZE_JOBS.setdefault(
+            job_id,
+            {
+                "status": "running",
+                "percent": 0,
+                "stage": "Starting analysis...",
+                "detail": "",
+                "current_chunk": 0,
+                "total_chunks": 0,
+            },
+        )
+        entry.update(updates)
+        entry["updated_at"] = time.time()
+
+
+def _run_summarize_job(github_url: str, job_id: Optional[str]) -> dict:
+    github_analyzer = GitHubAnalyzer()
+    summarizer = RepoSummarizer()
+
+    def on_progress(info: dict) -> None:
+        _set_summarize_progress(job_id, status="running", **info)
+
+    _set_summarize_progress(job_id, status="running", percent=3, stage="Fetching repository structure...")
+    analysis_data = github_analyzer.analyze_github_repo(github_url, progress_callback=on_progress)
+
+    file_count = len(analysis_data.get("key_source_files", {}))
+    _set_summarize_progress(
+        job_id,
+        status="running",
+        percent=18,
+        stage="Inspecting important source files...",
+        detail=f"{file_count} files fetched",
+    )
+
+    summary = summarizer.generate_summary(analysis_data, progress_callback=on_progress)
+
+    summary['name'] = analysis_data.get('name', '')
+    summary['description'] = analysis_data.get('description', '')
+    summary['stars'] = analysis_data.get('stars', 0)
+    summary['language'] = analysis_data.get('language', '')
+
+    _set_summarize_progress(job_id, status="complete", percent=100, stage="Summary ready")
+
+    return {
+        "status": "success",
+        "summary": summary,
+        "raw_analysis": {
+            "file_tree": analysis_data.get('file_tree', []),
+            "tech_stack": analysis_data.get('tech_stack', []),
+            "dependencies": analysis_data.get('dependencies', [])
+        }
+    }
+
+
+@app.get("/summarize-github/progress/{job_id}")
+async def get_summarize_progress(job_id: str):
+    """Return live progress for an in-flight or completed summarization job."""
+    with _SUMMARIZE_JOBS_LOCK:
+        entry = _SUMMARIZE_JOBS.get(job_id)
+        if not entry:
+            return {
+                "status": "pending",
+                "percent": 2,
+                "stage": "Starting analysis...",
+                "detail": "",
+                "current_chunk": 0,
+                "total_chunks": 0,
+            }
+        return {k: v for k, v in entry.items() if k != "updated_at"}
+
 
 @app.post("/summarize-github")
 async def summarize_github_repo(request: GitHubSummarizeRequest):
     """
     Analyze a GitHub repository URL and generate an AI-powered summary WITHOUT cloning.
     """
+    job_id = (request.job_id or "").strip() or None
+    if job_id:
+        _set_summarize_progress(job_id, status="running", percent=2, stage="Initializing analyzer...")
     try:
-        # Initialize analyzers
-        github_analyzer = GitHubAnalyzer()
-        summarizer = RepoSummarizer()
-        
-        # Step 1: Extract data from GitHub APIs
-        analysis_data = github_analyzer.analyze_github_repo(request.github_url)
-        
-        # Step 2: Generate AI summary using Ollama
-        summary = summarizer.generate_summary(analysis_data)
-        
-        # Merge GitHub metadata with AI summary
-        summary['name'] = analysis_data.get('name', '')
-        summary['description'] = analysis_data.get('description', '')
-        summary['stars'] = analysis_data.get('stars', 0)
-        summary['language'] = analysis_data.get('language', '')
-        
-        return {
-            "status": "success",
-            "summary": summary,
-            "raw_analysis": {
-                "file_tree": analysis_data.get('file_tree', []),
-                "tech_stack": analysis_data.get('tech_stack', []),
-                "dependencies": analysis_data.get('dependencies', [])
-            }
-        }
+        return await asyncio.to_thread(_run_summarize_job, request.github_url, job_id)
     except ValueError as e:
+        _set_summarize_progress(job_id, status="error", stage="Failed", detail=str(e))
         return {"status": "error", "message": str(e)}
     except Exception as e:
+        _set_summarize_progress(job_id, status="error", stage="Failed", detail=str(e))
         return {"status": "error", "message": str(e)}
 
 # --- AI Agent Endpoints ---
@@ -396,11 +477,26 @@ class FileAuditRequest(BaseModel):
     code: str
     filename: str = "scratch.py"
     language: str = "python"
+    deep: bool = False
 
 class WorkspaceFileWriteRequest(BaseModel):
     session_id: str = "default"
     path: str
     content: str = ""
+
+class WorkspaceCloneRequest(BaseModel):
+    session_id: str = "default"
+    github_url: str
+    branch: str | None = None
+
+class WorkspaceDeleteRequest(BaseModel):
+    session_id: str = "default"
+    path: str
+
+class WorkspaceSearchRequest(BaseModel):
+    session_id: str = "default"
+    query: str
+    max_results: int = 50
 
 class TerminalExecRequest(BaseModel):
     session_id: str = "default"
@@ -412,14 +508,15 @@ async def run_agent_code(request: CodeRunRequest):
     """
     Executes Python or JavaScript code snippets safely and returns terminal output, duration, and exit status.
     """
-    return agent_service.run_code(request.code, request.language)
+    return await asyncio.to_thread(agent_service.run_code, request.code, request.language)
 
 @app.post("/api/agent/modify")
 async def modify_agent_code(request: CodeModifyRequest):
     """
     AI Agent endpoint for file-aware code modifications, bug fixes, diff generation, and post-edit bug auditing.
     """
-    return agent_service.modify_code(
+    return await asyncio.to_thread(
+        agent_service.modify_code,
         request.code,
         request.prompt,
         request.action,
@@ -432,41 +529,70 @@ async def explain_agent_code(request: CodeExplainRequest):
     """
     AI Agent endpoint for explaining code architecture, complexity analysis, and recommendations.
     """
-    return agent_service.explain_code(request.code, request.language)
+    return await asyncio.to_thread(agent_service.explain_code, request.code, request.language)
 
 @app.post("/api/agent/scan-repo")
 async def scan_repository_bugs(request: RepoScanRequest):
     """
     AI Agent endpoint to audit any chosen repository for logical, syntactical, runtime, and security bugs.
     """
-    return agent_service.scan_repo_bugs(request.github_url)
+    return await asyncio.to_thread(agent_service.scan_repo_bugs, request.github_url)
 
 @app.post("/api/agent/repo-tree")
 async def get_agent_repo_tree(request: RepoScanRequest):
     """Returns the real file tree of a GitHub repository for the IDE file explorer."""
-    return agent_service.get_repo_tree(request.github_url)
+    return await asyncio.to_thread(agent_service.get_repo_tree, request.github_url)
 
 @app.post("/api/agent/repo-file")
 async def get_agent_repo_file(request: RepoFileRequest):
     """Fetches a real source file from a GitHub repository for editing and auditing."""
-    return agent_service.get_repo_file(request.github_url, request.path, request.branch)
+    return await asyncio.to_thread(agent_service.get_repo_file, request.github_url, request.path, request.branch)
 
 @app.post("/api/agent/audit-file")
 async def audit_agent_file(request: FileAuditRequest):
     """Audits a single open code file for syntax errors, logic bugs, runtime issues, and security vulnerabilities."""
-    return agent_service.audit_single_file(request.code, request.filename, request.language)
+    return await asyncio.to_thread(
+        agent_service.audit_single_file,
+        request.code,
+        request.filename,
+        request.language,
+        deep=request.deep,
+    )
 
 @app.post("/api/agent/workspace/write")
 async def write_agent_workspace_file(request: WorkspaceFileWriteRequest):
     """Writes an IDE buffer to the session workspace directory so terminal commands run against it."""
-    return agent_service.sync_workspace_file(request.session_id, request.path, request.content)
+    return await asyncio.to_thread(agent_service.sync_workspace_file, request.session_id, request.path, request.content)
+
+@app.post("/api/agent/workspace/clone")
+async def clone_agent_workspace_repo(request: WorkspaceCloneRequest):
+    """Shallow-clones or pulls a GitHub repository into the IDE session workspace."""
+    return await asyncio.to_thread(
+        agent_service.clone_repo_to_workspace,
+        request.session_id,
+        request.github_url,
+        request.branch,
+    )
+
+@app.post("/api/agent/workspace/delete")
+async def delete_agent_workspace_file(request: WorkspaceDeleteRequest):
+    """Deletes a file inside the IDE session workspace."""
+    return await asyncio.to_thread(agent_service.delete_workspace_file, request.session_id, request.path)
+
+@app.post("/api/agent/workspace/search")
+async def search_agent_workspace(request: WorkspaceSearchRequest):
+    """Fast text search across all files in the IDE session workspace."""
+    return await asyncio.to_thread(
+        agent_service.search_workspace,
+        request.session_id,
+        request.query,
+        request.max_results,
+    )
 
 @app.post("/api/agent/terminal/exec")
 async def exec_agent_terminal_command(request: TerminalExecRequest):
     """Executes a shell command in the IDE session workspace directory."""
-    return agent_service.exec_terminal_command(request.session_id, request.command, request.cwd)
-
-
+    return await asyncio.to_thread(agent_service.exec_terminal_command, request.session_id, request.command, request.cwd)
 
 
 if __name__ == "__main__":

@@ -25,9 +25,9 @@ class RepoSummarizer:
         os.makedirs(self.chunk_cache_dir, exist_ok=True)
         os.makedirs(self.final_cache_dir, exist_ok=True)
 
-        # Keep individual chunk prompts comfortably below the 8K context used below.
-        self.chunk_size = 4500
-        self.max_chunk_chars_for_final = 12000
+        # Keep individual chunk prompts comfortably below the 2048-token context used below.
+        self.chunk_size = 3500
+        self.max_chunk_chars_for_final = 4500
         # Files that do not contribute significantly to understanding
         # application behavior or architecture.
         self.ignored_extensions = {
@@ -107,7 +107,7 @@ class RepoSummarizer:
             "pnpm-lock.yaml",
             "pnpm-lock.yml",
         }
-    
+
     def _filter_unnecessary_files(self, source_files):
         """Remove styling, assets, generated files and other low-value files."""
         filtered = {}
@@ -141,7 +141,7 @@ class RepoSummarizer:
             filtered[path] = code
 
         return filtered
-    def generate_summary(self, analysis_data):
+    def generate_summary(self, analysis_data, progress_callback=None):
         """
         Generates a structured summary of the repository.
 
@@ -152,12 +152,29 @@ class RepoSummarizer:
         Chunk summaries are cached by content hash, so unchanged chunks are
         not reprocessed on later runs.
         """
+        def emit(percent, stage, detail="", current_chunk=0, total_chunks=0):
+            if callable(progress_callback):
+                try:
+                    progress_callback(
+                        {
+                            "percent": max(0, min(100, int(percent))),
+                            "stage": stage,
+                            "detail": detail,
+                            "current_chunk": current_chunk,
+                            "total_chunks": total_chunks,
+                        }
+                    )
+                except Exception:
+                    pass
+
         try:
             # Fast path: the complete repository has not changed.
+            emit(18, "Checking summary cache...")
             final_cache_key = self._make_final_cache_key(analysis_data)
             cached_final = self._load_final_cache(final_cache_key)
             if cached_final is not None:
                 print("[CACHE] Final repository summary hit.")
+                emit(100, "Loaded cached summary")
                 self.save_output(cached_final)
                 return cached_final
 
@@ -170,18 +187,24 @@ class RepoSummarizer:
             # This avoids adding extra LLM calls when chunking is unnecessary.
             total_source_chars = sum(len(code or "") for code in source_files.values())
             if total_source_chars <= self.chunk_size:
+                chunk_summaries = []
+                emit(45, "AI model is analyzing repository...", f"{len(source_files)} files")
                 prompt = self._build_prompt(analysis_data)
-                response_text = self._ollama_generate(prompt, num_ctx=8192, num_predict=2048)
+                response_text = self._ollama_generate(prompt, num_ctx=2048, num_predict=1024)
             else:
                 print(
                     f"[CHUNK] Repository source is {total_source_chars:,} chars; "
                     f"processing in chunks of {self.chunk_size:,} chars."
                 )
-                chunk_summaries = self._summarize_source_chunks(source_files)
+                chunk_summaries = self._summarize_source_chunks(
+                    source_files,
+                    progress_callback=progress_callback,
+                )
 
                 # Final prompt contains compact summaries instead of the full source.
+                emit(85, "Synthesizing final AI summary...", f"{len(chunk_summaries)} chunks analyzed")
                 prompt = self._build_chunk_synthesis_prompt(analysis_data, chunk_summaries)
-                response_text = self._ollama_generate(prompt, num_ctx=8192, num_predict=2048)
+                response_text = self._ollama_generate(prompt, num_ctx=2048, num_predict=1024)
 
             if response_text:
                 # Preserve the COMPLETE final Ollama response exactly as returned.
@@ -197,9 +220,13 @@ class RepoSummarizer:
                     and parsed_llm.get("what_it_does")
                     and parsed_llm.get("what_it_does") != "Analysis complete."
                 ):
-                    summary = self._merge_deterministic_analysis(parsed_llm, analysis_data)
+                    emit(95, "Merging repository metadata...")
+                    summary = self._merge_deterministic_analysis(
+                        parsed_llm, analysis_data, chunk_summaries=chunk_summaries
+                    )
                     self._save_final_cache(final_cache_key, summary)
                     self.save_output(summary)
+                    emit(100, "Summary ready")
                     return summary
 
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
@@ -207,33 +234,50 @@ class RepoSummarizer:
                 f"[INFO] Ollama LLM unavailable ({type(e).__name__}). "
                 "Performing deep repository content analysis."
             )
+            emit(90, "AI model unavailable — running deep content analysis...")
         except Exception as e:
             print(f"[WARN] Error invoking Ollama: {str(e)}. Falling back to content analysis.")
+            emit(90, "Finalizing repository content analysis...")
 
         summary = self._generate_intelligent_summary(analysis_data)
         self.save_output(summary)
+        emit(100, "Summary ready")
         return summary
 
-    def _ollama_generate(self, prompt, num_ctx=8192, num_predict=2048):
+    def _ollama_generate(self, prompt, num_ctx=2048, num_predict=1024):
         """Send one prompt to Ollama and return its raw response text."""
-        response = requests.post(
-            f"{self.ollama_url}/api/generate",
-            json={
-                "model": self.model,
-                "prompt": prompt,
-                "stream": False,
-                "format": "json",
-                "options": {
-                    "temperature": 0.1,
-                    "num_ctx": num_ctx,
-                    "num_predict": num_predict,
+        def _post(ctx_size):
+            return requests.post(
+                f"{self.ollama_url}/api/generate",
+                json={
+                    "model": self.model,
+                    "prompt": prompt,
+                    "stream": False,
+                    "format": "json",
+                    "options": {
+                        "temperature": 0.1,
+                        "num_ctx": ctx_size,
+                        "num_predict": num_predict,
+                        "use_mmap": True,
+                    },
                 },
-            },
-            timeout=1000,
-        )
+                timeout=1000,
+            )
+
+        response = _post(num_ctx)
+        if response.status_code == 500 and num_ctx > 2048:
+            response = _post(2048)
 
         if response.status_code != 200:
-            raise RuntimeError(f"Ollama returned HTTP {response.status_code}")
+            detail = ""
+            try:
+                detail = response.json().get("error", "")
+            except Exception:
+                detail = response.text[:300]
+            raise RuntimeError(
+                f"Ollama returned HTTP {response.status_code}"
+                + (f": {detail}" if detail else "")
+            )
 
         return response.json().get("response", "").strip()
 
@@ -245,9 +289,9 @@ class RepoSummarizer:
         # Include model and prompt version so cache entries are invalidated when
         # the model or chunk-analysis instructions change.
         cache_input = (
-            "chunk-v2\\n"
-            f"model={self.model}\\n"
-            f"path={path}\\n"
+            "chunk-v3\n"
+            f"model={self.model}\n"
+            f"path={path}\n"
             f"chunk={chunk}"
         )
         return self._cache_hash(cache_input)
@@ -256,7 +300,7 @@ class RepoSummarizer:
         """Hash the source/structure inputs that affect the LLM summary."""
         source_files = analysis_data.get("key_source_files", {})
         payload = {
-            "version": "final-v2",
+            "version": "final-v3",
             "model": self.model,
             "name": analysis_data.get("name", ""),
             "file_tree": analysis_data.get("file_tree", []),
@@ -334,9 +378,10 @@ SOURCE CODE:
 {chunk}
 """.strip()
 
-    def _summarize_source_chunks(self, source_files):
+    def _summarize_source_chunks(self, source_files, progress_callback=None):
         """Summarize each chunk, reusing cached results for unchanged chunks."""
         summaries = []
+        work_items = []
 
         for path, code in source_files.items():
             if not code:
@@ -357,56 +402,93 @@ SOURCE CODE:
                 continue
 
             chunks = self._split_code_into_chunks(cleaned)
-
+            total_in_file = len(chunks)
             for index, chunk in enumerate(chunks, start=1):
-                cache_key = self._make_chunk_cache_key(path, chunk)
-                cache_path = os.path.join(self.chunk_cache_dir, f"{cache_key}.json")
+                work_items.append((path, index, total_in_file, chunk))
 
-                cached = None
-                if os.path.exists(cache_path):
-                    try:
-                        with open(cache_path, "r", encoding="utf-8") as f:
-                            cached = json.load(f)
-                    except (OSError, json.JSONDecodeError):
-                        cached = None
+        total_work = len(work_items)
+        for completed, (path, index, total_in_file, chunk) in enumerate(work_items, start=1):
+            cache_key = self._make_chunk_cache_key(path, chunk)
+            cache_path = os.path.join(self.chunk_cache_dir, f"{cache_key}.json")
 
-                if cached:
-                    print(f"[CACHE] Chunk hit: {path} ({index}/{len(chunks)})")
-                    chunk_result = cached
-                else:
-                    print(f"[LLM] Chunk: {path} ({index}/{len(chunks)})")
-                    chunk_prompt = self._build_chunk_prompt(
-                        path, index, len(chunks), chunk
-                    )
-                    raw = self._ollama_generate(
-                        chunk_prompt, num_ctx=8192, num_predict=768
-                    )
-                    try:
-                        chunk_result = json.loads(raw)
-                    except json.JSONDecodeError:
-                        chunk_result = self._extract_json(raw)
+            cached = None
+            if os.path.exists(cache_path):
+                try:
+                    with open(cache_path, "r", encoding="utf-8") as f:
+                        cached = json.load(f)
+                except (OSError, json.JSONDecodeError):
+                    cached = None
 
-                    if not isinstance(chunk_result, dict):
-                        chunk_result = {
-                            "file": path,
-                            "chunk": index,
-                            "summary": raw[:1500],
-                            "components": [],
-                            "evidence": [],
+            pct = 25 + int(((completed - 1) / max(1, total_work)) * 55)
+            if callable(progress_callback):
+                try:
+                    progress_callback(
+                        {
+                            "percent": pct,
+                            "stage": (
+                                f"Loaded cached chunk {completed}/{total_work}"
+                                if cached
+                                else f"AI analyzing chunk {completed}/{total_work}"
+                            ),
+                            "detail": f"{path} ({index}/{total_in_file})",
+                            "current_chunk": completed,
+                            "total_chunks": total_work,
                         }
+                    )
+                except Exception:
+                    pass
 
-                    with open(cache_path, "w", encoding="utf-8") as f:
-                        json.dump(chunk_result, f, indent=2, ensure_ascii=False)
+            if cached:
+                print(f"[CACHE] Chunk hit: {path} ({index}/{total_in_file})")
+                chunk_result = cached
+            else:
+                print(f"[LLM] Chunk: {path} ({index}/{total_in_file})")
+                chunk_prompt = self._build_chunk_prompt(
+                    path, index, total_in_file, chunk
+                )
+                raw = self._ollama_generate(
+                    chunk_prompt, num_ctx=2048, num_predict=640
+                )
+                try:
+                    chunk_result = json.loads(raw)
+                except json.JSONDecodeError:
+                    chunk_result = self._extract_json(raw)
 
-                summaries.append(chunk_result)
+                if not isinstance(chunk_result, dict):
+                    chunk_result = {
+                        "file": path,
+                        "chunk": index,
+                        "summary": raw[:1500],
+                        "components": [],
+                        "evidence": [],
+                    }
+
+                with open(cache_path, "w", encoding="utf-8") as f:
+                    json.dump(chunk_result, f, indent=2, ensure_ascii=False)
+
+            summaries.append(chunk_result)
+
+            done_pct = 25 + int((completed / max(1, total_work)) * 55)
+            if callable(progress_callback):
+                try:
+                    progress_callback(
+                        {
+                            "percent": done_pct,
+                            "stage": f"Analyzed chunk {completed}/{total_work}",
+                            "detail": f"{path} ({index}/{total_in_file})",
+                            "current_chunk": completed,
+                            "total_chunks": total_work,
+                        }
+                    )
+                except Exception:
+                    pass
 
         return summaries
 
     def _build_chunk_synthesis_prompt(self, analysis_data, chunk_summaries):
         """Build the final prompt from compact cached chunk summaries."""
         file_tree = analysis_data.get("file_tree", [])
-        tech_stack = analysis_data.get("tech_stack", [])
-        dependencies = analysis_data.get("dependencies", [])
+        tech_stack, dependencies = self._detect_tech_stack_and_dependencies(analysis_data)
 
         tree_text = "\n".join(
             f"{item.get('type', 'file')}: {item.get('name', '')}"
@@ -416,9 +498,9 @@ SOURCE CODE:
         evidence = []
         for item in chunk_summaries:
             evidence.append(
-                f"--- {item.get('file', 'unknown')} / chunk {item.get('chunk', '?')} ---\\n"
-                f"Summary: {item.get('summary', '')}\\n"
-                f"Components: {json.dumps(item.get('components', []), ensure_ascii=False)}\\n"
+                f"--- {item.get('file', 'unknown')} / chunk {item.get('chunk', '?')} ---\n"
+                f"Summary: {item.get('summary', '')}\n"
+                f"Components: {json.dumps(item.get('components', []), ensure_ascii=False)}\n"
                 f"Evidence: {json.dumps(item.get('evidence', []), ensure_ascii=False)}"
             )
 
@@ -427,45 +509,36 @@ SOURCE CODE:
             evidence_text = evidence_text[:self.max_chunk_chars_for_final] + "\n[CHUNK SUMMARIES TRUNCATED]"
 
         return f"""
-You are an expert software architect analyzing a repository from source-code
-evidence that has already been summarized chunk-by-chunk.
-
-Use ONLY the supplied code evidence and repository structure. Do not invent
-features. Resolve repeated or partial observations across chunks and infer the
-overall end-to-end behavior.
+You are a senior software architect analyzing a repository from source-code evidence.
+Use ONLY the supplied evidence. Explain specifically what the code does, its data flow,
+functions/structs/classes, file I/O or APIs, and system architecture.
 
 REPOSITORY STRUCTURE:
-{tree_text[:6000]}
+{tree_text[:2000]}
 
 DETECTED TECHNOLOGIES:
 {json.dumps(tech_stack)}
 
-DETECTED DEPENDENCIES:
-{json.dumps(dependencies[:30])}
+DETECTED DEPENDENCIES / HEADERS:
+{json.dumps(dependencies[:20])}
 
 CHUNK-LEVEL SOURCE EVIDENCE:
 {evidence_text}
 
-Return ONLY valid JSON with exactly this structure:
-
+Return ONLY valid JSON with this exact structure:
 {{
-  "what_it_does": "Clear 2-4 sentence plain-language explanation of actual software behavior.",
-  "project_type": "Best inferred application/project type.",
+  "what_it_does": "Detailed 3-5 sentence explanation of what the code does, inputs, outputs, and storage/APIs.",
+  "project_type": "Best inferred application type",
   "confidence": "High/Medium/Low",
-  "confidence_reason": "Strongest code evidence behind the conclusion.",
-  "core_features": [
-    "Feature directly supported by source code"
-  ],
-  "core_workflow": [
-    "Step 1",
-    "Step 2",
-    "Step 3"
-  ],
-  "key_components": [
-    "path/component: purpose inferred from its code"
-  ],
+  "confidence_reason": "Strongest code evidence behind the conclusion",
+  "architecture": "Detailed system architecture: entry point, layers/modules, key functions/data structures, data flow, and storage/I/O.",
+  "tech_stack": ["Exact programming languages, frameworks, libraries, or standard headers used"],
+  "core_features": ["Specific feature with brief detail from the code"],
+  "core_workflow": ["Step 1: exact input/action", "Step 2: processing", "Step 3: output/storage"],
+  "key_components": ["file/module: exact functions and responsibility"],
+  "how_to_run": "Concrete compile/install/run commands inferred from the language and entry point",
   "difficulty": "Beginner/Intermediate/Advanced",
-  "best_for": "Likely target users or developers of the software"
+  "best_for": "Specific target users or developers"
 }}
 
 Do not include any text outside the JSON.
@@ -526,7 +599,7 @@ Do not include any text outside the JSON.
         # --- 4. Purpose Analysis -> what_it_does ---
         readme_intro = analysis_data.get('readme_intro', '')
         pkg_desc = analysis_data.get('package_description', {}).get('description', '')
-        
+
         purpose_parts = []
         if readme_intro:
             purpose_parts.append(readme_intro)
@@ -534,10 +607,10 @@ Do not include any text outside the JSON.
             purpose_parts.append(pkg_desc)
         elif description and description != 'No description provided':
             purpose_parts.append(description.strip())
-        
+
         if topics:
             purpose_parts.append(f"Key topics & focus areas: {', '.join(topics[:6])}.")
-            
+
         if purpose_parts:
             what_it_does = " ".join(purpose_parts[:2]).strip()
             if len(what_it_does) > 600:
@@ -551,7 +624,7 @@ Do not include any text outside the JSON.
         route_paths = analysis_data.get('route_paths', [])
         ui_strings = analysis_data.get('ui_strings', [])
         docstrings = analysis_data.get('docstrings', [])
-        
+
         keyword_map = {
             'auth': 'Manages user authentication and authorization',
             'login': 'Handles user login',
@@ -566,19 +639,19 @@ Do not include any text outside the JSON.
             'dashboard': 'Provides a central data dashboard',
             'generate': 'Generates reports, invoices, or content'
         }
-        
+
         core_features = set()
-        
+
         for route in route_paths:
             for kw, phrase in keyword_map.items():
                 if kw in route.lower():
                     core_features.add(phrase)
-                    
+
         for text in ui_strings + docstrings:
             for kw, phrase in keyword_map.items():
                 if kw in text.lower():
                     core_features.add(phrase)
-        
+
         # Add basic feature if none found
         if not core_features:
             if api_endpoints:
@@ -623,16 +696,132 @@ Do not include any text outside the JSON.
             "contributing_guide": contributing_guide
         }
 
-    def _extract_project_file_analysis(self, key_source_files, config_files):
-        """Analyzes all source and configuration files to build a comprehensive file-by-file summary"""
+    def _detect_tech_stack_and_dependencies(self, analysis_data):
+        """Infer real languages, libraries, headers, and imports from files and metadata."""
+        key_source_files = analysis_data.get("key_source_files", {}) or {}
+        config_files = analysis_data.get("config_files", {}) or {}
+        combined = {**config_files, **key_source_files}
+
+        tech_stack = []
+        seen_tech = set()
+
+        def add_tech(item):
+            clean = str(item or "").strip()
+            if not clean or clean.lower() in {"unknown", "software development", "none"}:
+                return
+            if clean.lower() not in seen_tech:
+                seen_tech.add(clean.lower())
+                tech_stack.append(clean)
+
+        # 1. Existing analyzer detections + GitHub primary language
+        for t in analysis_data.get("tech_stack", []) or []:
+            add_tech(t)
+        add_tech(analysis_data.get("language", ""))
+
+        # 2. Language detection by file extension
+        ext_map = {
+            ".c": "C",
+            ".h": "C Header",
+            ".cpp": "C++",
+            ".cc": "C++",
+            ".cxx": "C++",
+            ".hpp": "C++",
+            ".py": "Python",
+            ".js": "JavaScript",
+            ".mjs": "JavaScript",
+            ".cjs": "JavaScript",
+            ".jsx": "React (JSX)",
+            ".ts": "TypeScript",
+            ".tsx": "React (TSX)",
+            ".java": "Java",
+            ".go": "Go",
+            ".rs": "Rust",
+            ".php": "PHP",
+            ".rb": "Ruby",
+            ".cs": "C#",
+            ".sql": "SQL",
+            ".html": "HTML",
+            ".sh": "Shell Script",
+            ".ps1": "PowerShell",
+            ".bat": "Windows Batch",
+        }
+        for path in combined:
+            ext = os.path.splitext(path.lower())[1]
+            if ext in ext_map:
+                add_tech(ext_map[ext])
+
+        # 3. Code-level imports / headers / dependencies
+        dependencies = []
+        seen_dep = set()
+
+        def add_dep(item):
+            clean = str(item or "").strip()
+            if not clean or clean.lower() in {"core package modules", "none"}:
+                return
+            if clean.lower() not in seen_dep:
+                seen_dep.add(clean.lower())
+                dependencies.append(clean)
+
+        for d in analysis_data.get("dependencies", []) or []:
+            add_dep(d)
+
+        c_header_labels = {
+            "stdio.h": "C Standard Library (stdio.h — I/O)",
+            "stdlib.h": "C Standard Library (stdlib.h — memory/utils)",
+            "string.h": "C Standard Library (string.h — strings)",
+            "math.h": "C Math Library (math.h)",
+            "time.h": "C Time Library (time.h)",
+            "conio.h": "Windows/DOS Console I/O (conio.h)",
+            "windows.h": "Win32 API (windows.h)",
+        }
+
+        for path, content in key_source_files.items():
+            if not content:
+                continue
+            ext = os.path.splitext(path.lower())[1]
+            if ext in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp"):
+                for inc in re.findall(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', content, re.MULTILINE):
+                    add_dep(inc)
+                    if inc.lower() in c_header_labels:
+                        add_tech(c_header_labels[inc.lower()])
+                if re.search(r'\bfopen\s*\(', content):
+                    add_tech("File-based Persistence (fopen/FILE*)")
+            elif ext == ".py":
+                for mod in re.findall(r'^\s*(?:from\s+([a-zA-Z0-9_]+)|import\s+([a-zA-Z0-9_]+))', content, re.MULTILINE):
+                    add_dep(mod[0] or mod[1])
+            elif ext in (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"):
+                for mod in re.findall(r'(?:from\s+["\']([^"\'./][^"\']*)["\']|require\(["\']([^"\'./][^"\']*)["\']\))', content):
+                    add_dep((mod[0] or mod[1]).split("/")[0])
+
+        return tech_stack[:12], dependencies[:20]
+
+    def _extract_project_file_analysis(self, key_source_files, config_files, chunk_summaries=None):
+        """Analyzes source/config files and enriches insights with LLM chunk summaries."""
         file_analysis = []
         combined_files = {**config_files, **key_source_files}
 
+        # Map chunk summaries by normalized file path
+        chunk_by_file = {}
+        for item in chunk_summaries or []:
+            fpath = str(item.get("file", "")).replace("\\", "/").strip()
+            if not fpath:
+                continue
+            summary_text = str(item.get("summary", "")).strip()
+            comps = [str(c).strip() for c in (item.get("components") or []) if str(c).strip()]
+            entry = chunk_by_file.setdefault(fpath, {"summaries": [], "components": []})
+            if summary_text:
+                entry["summaries"].append(summary_text)
+            for c in comps:
+                if c not in entry["components"]:
+                    entry["components"].append(c)
+
         for path, content in combined_files.items():
-            lines = content.splitlines()
+            norm_path = str(path).replace("\\", "/")
+            lines = (content or "").splitlines()
             line_count = len(lines)
             path_lower = path.lower()
-            role = "Code Module / Script"
+            ext = os.path.splitext(path_lower)[1]
+            role = "Source Code Module"
             insights = []
 
             if 'package.json' in path_lower:
@@ -642,7 +831,7 @@ Do not include any text outside the JSON.
                     scripts = list(data.get('scripts', {}).keys())
                     if scripts:
                         insights.append(f"Npm scripts: `{', '.join(scripts[:6])}`")
-                except:
+                except Exception:
                     pass
             elif 'requirements.txt' in path_lower:
                 role = "Python Package Dependencies"
@@ -657,6 +846,43 @@ Do not include any text outside the JSON.
                 base_img = re.search(r'(?i)^FROM\s+([^\s]+)', content, re.MULTILINE)
                 if base_img:
                     insights.append(f"Base image: `{base_img.group(1)}`")
+            elif path_lower.endswith(('.md', '.rst')):
+                role = "Project Documentation"
+                insights.append(f"{line_count} lines of documentation")
+            elif ext in ('.txt', '.csv'):
+                if re.search(r'(bill|receipt|invoice|order|output|log)', path_lower):
+                    role = "Billing / Output Data File"
+                elif line_count == 0:
+                    role = "Empty Data / Placeholder Text File"
+                else:
+                    role = "Text Data / Reference File"
+                insights.append(f"{line_count} lines" + (" (empty file)" if line_count == 0 else ""))
+            elif ext in ('.c', '.cpp', '.cc', '.cxx', '.h', '.hpp'):
+                has_main = bool(re.search(r'\b(?:int|void)\s+main\s*\(', content or ""))
+                role = (
+                    f"{'C++' if ext in ('.cpp', '.cc', '.cxx', '.hpp') else 'C'} "
+                    + ("Application Entry Point & Core Logic" if has_main else "Module / Header File")
+                )
+                headers = re.findall(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', content or "", re.MULTILINE)
+                structs = re.findall(r'\b(?:struct|class)\s+([a-zA-Z_][a-zA-Z0-9_]*)', content or "")
+                c_funcs = re.findall(
+                    r'^\s*(?:static\s+|inline\s+|const\s+)*(?:void|int|float|double|char|long|short|bool|FILE)\s*\*?\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\([^;]*\)\s*\{',
+                    content or "",
+                    re.MULTILINE,
+                )
+                c_funcs = [f for f in dict.fromkeys(c_funcs) if f not in {'if', 'for', 'while', 'switch', 'else'}]
+                if headers:
+                    insights.append(f"Headers: `{', '.join(dict.fromkeys(headers))}`")
+                if structs:
+                    insights.append(f"Structs: `{', '.join(list(dict.fromkeys(structs))[:6])}`")
+                if c_funcs:
+                    insights.append(f"Functions: `{', '.join(c_funcs[:8])}`")
+                if re.search(r'\bfopen\s*\(', content or ""):
+                    file_refs = re.findall(r'fopen\s*\(\s*"([^"]+)"', content or "")
+                    if file_refs:
+                        insights.append(f"File I/O: `{', '.join(dict.fromkeys(file_refs))}`")
+                    else:
+                        insights.append("Uses file I/O (`fopen`)")
             elif re.search(r'(?:main|app|server)\.py$', path_lower):
                 role = "Backend Service Entry Point & API Server"
                 endpoints = re.findall(r'@(?:app|router)\.(get|post|put|delete|patch)\(["\']([^"\']+)["\']', content, re.IGNORECASE)
@@ -694,9 +920,14 @@ Do not include any text outside the JSON.
                 if tests:
                     insights.append(f"{len(tests)} test cases defined")
             else:
-                funcs = re.findall(r'(?:def|function|const|class)\s+([a-zA-Z0-9_]+)', content)
+                funcs = re.findall(r'(?:def|function|const|class)\s+([a-zA-Z0-9_]+)', content or "")
                 if funcs:
-                    insights.append(f"Exports: `{', '.join(list(set(funcs))[:5])}`")
+                    insights.append(f"Symbols: `{', '.join(list(dict.fromkeys(funcs))[:6])}`")
+
+            # Enrich with LLM chunk summary if available
+            ai_info = chunk_by_file.get(norm_path)
+            if ai_info and ai_info["summaries"]:
+                insights.append(ai_info["summaries"][0][:260])
 
             insight_text = " | ".join(insights) if insights else f"{line_count} lines of code"
 
@@ -712,7 +943,7 @@ Do not include any text outside the JSON.
     def _extract_api_endpoints(self, key_source_files):
         """Scans code files for REST API route definitions"""
         endpoints = []
-        
+
         for path, content in key_source_files.items():
             # Python FastAPI / Flask routes
             py_matches = re.findall(r'@(?:app|router)\.(get|post|put|delete|patch)\(["\']([^"\']+)["\']', content, re.IGNORECASE)
@@ -819,6 +1050,31 @@ Do not include any text outside the JSON.
                     lines = [line.strip() for line in extracted.split('\n') if line.strip() and not line.strip().startswith('```')]
                     return "\n".join(lines[:8])
 
+        key_source_files = key_source_files or {}
+        c_files = [p for p in key_source_files if p.lower().endswith('.c')]
+        cpp_files = [p for p in key_source_files if p.lower().endswith(('.cpp', '.cc', '.cxx'))]
+        java_files = [p for p in key_source_files if p.lower().endswith('.java')]
+
+        if c_files or 'C' in tech_stack:
+            entry = c_files[0] if c_files else 'main.c'
+            exe = os.path.splitext(os.path.basename(entry))[0]
+            return (
+                "1. Install GCC (MinGW on Windows or `build-essential` on Linux).\n"
+                f"2. Compile: `gcc {entry} -o {exe}`\n"
+                f"3. Run: `./{exe}` (Windows: `{exe}.exe`)"
+            )
+        if cpp_files or 'C++' in tech_stack:
+            entry = cpp_files[0] if cpp_files else 'main.cpp'
+            exe = os.path.splitext(os.path.basename(entry))[0]
+            return (
+                "1. Install G++.\n"
+                f"2. Compile: `g++ {entry} -o {exe}`\n"
+                f"3. Run: `./{exe}` (Windows: `{exe}.exe`)"
+            )
+        if java_files or 'Java' in tech_stack:
+            entry = java_files[0] if java_files else 'Main.java'
+            cls = os.path.splitext(os.path.basename(entry))[0]
+            return f"1. Compile: `javac {entry}`\n2. Run: `java {cls}`"
         if any(t in ['Python', 'FastAPI', 'Flask', 'Django'] for t in tech_stack):
             return "1. Clone repository.\n2. Run `pip install -r requirements.txt`.\n3. Run entrypoint script (`python main.py` or `uvicorn`)."
         elif any(t in ['Node.js', 'React', 'Vue.js', 'Next.js'] for t in tech_stack):
@@ -827,41 +1083,75 @@ Do not include any text outside the JSON.
             return "1. Clone repository.\n2. Run `cargo build`.\n3. Run `cargo run`."
         elif 'Go' in tech_stack:
             return "1. Clone repository.\n2. Run `go run main.go`."
-        
-        return "Run using the detected project entry point and configuration files. README was excluded from analysis."
+
+        return "Run using the detected project entry point and configuration files."
 
     def _analyze_architecture(self, file_tree, config_files, tech_stack, key_source_files=None):
-        """Infers system architecture from directory layout, configs, and source code files"""
+        """Infers detailed system architecture from directory layout, code, data structures, and I/O"""
         tree_paths = [item['name'].lower() for item in file_tree]
         key_source_files = key_source_files or {}
-        
+
         is_monorepo = 'packages' in tree_paths or 'lerna.json' in config_files
         has_frontend = any('frontend' in p or 'client' in p or 'ui' in p for p in tree_paths)
         has_backend = any('backend' in p or 'server' in p or 'api' in p for p in tree_paths)
         has_docker = 'dockerfile' in [p.lower() for p in config_files.keys()] or 'docker-compose.yml' in [p.lower() for p in config_files.keys()]
 
-        arch_desc = []
+        entry_points = []
+        data_structures = []
+        functions = []
+        io_files = []
+        for path, code in key_source_files.items():
+            if not code:
+                continue
+            if re.search(r'\b(?:int|void)\s+main\s*\(|if\s+__name__\s*==|app\s*=\s*(?:FastAPI|Flask|express)', code):
+                entry_points.append(path)
+            for s in re.findall(r'\b(?:struct|class)\s+([a-zA-Z_][a-zA-Z0-9_]*)', code):
+                if s not in data_structures:
+                    data_structures.append(s)
+            for f in re.findall(
+                r'^\s*(?:def|function|(?:void|int|float|double|char|FILE)\s*\*?)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(',
+                code,
+                re.MULTILINE,
+            ):
+                if f not in functions and f not in {'if', 'for', 'while', 'switch', 'else', 'main'}:
+                    functions.append(f)
+            for fref in re.findall(r'fopen\s*\(\s*"([^"]+)"', code):
+                if fref not in io_files:
+                    io_files.append(fref)
+
+        arch_lines = []
         if is_monorepo:
-            arch_desc.append("Monorepo architecture organizing workspace modules into distinct package sub-directories.")
+            arch_lines.append("Architecture Pattern: Monorepo organizing workspace modules into package sub-directories.")
         elif has_frontend and has_backend:
-            arch_desc.append("Full-stack decoupled architecture featuring dedicated frontend and backend services.")
+            arch_lines.append("Architecture Pattern: Full-stack decoupled client/server architecture with separate frontend and backend services.")
         elif any(p.startswith('src/') for p in tree_paths):
-            arch_desc.append("Modular single-repository layout with primary core logic contained in `src/`.")
+            arch_lines.append("Architecture Pattern: Modular layered layout with core logic under `src/`.")
+        elif any(p.endswith(('.c', '.cpp')) for p in tree_paths):
+            arch_lines.append("Architecture Pattern: Single-process procedural CLI application with menu-driven/function-based control flow.")
         else:
-            arch_desc.append("Standard single-tier modular repository organization.")
+            arch_lines.append("Architecture Pattern: Single-tier modular repository organization.")
 
-        if key_source_files:
-            arch_desc.append(f"Inspected {len(key_source_files)} key application source code files to verify structure.")
-
+        if entry_points:
+            arch_lines.append(f"Entry Point(s): {', '.join(f'`{e}`' for e in entry_points[:3])}.")
+        if data_structures:
+            arch_lines.append(f"Data Structures / Entities: {', '.join(f'`{d}`' for d in data_structures[:8])}.")
+        if functions:
+            arch_lines.append(f"Core Functions / Routines: {', '.join(f'`{f}()`' for f in functions[:10])}.")
+        if io_files:
+            arch_lines.append(f"Storage / File I/O: Reads/writes {', '.join(f'`{r}`' for r in io_files[:6])}.")
+        elif any(p.endswith('.txt') for p in tree_paths):
+            txt_files = [item['name'] for item in file_tree if item['name'].lower().endswith('.txt')][:5]
+            arch_lines.append(f"Auxiliary Data Files: {', '.join(f'`{t}`' for t in txt_files)}.")
         if has_docker:
-            arch_desc.append("Includes Docker containerization configuration for isolated execution.")
+            arch_lines.append("Deployment: Includes Docker containerization configuration.")
 
-        return " ".join(arch_desc)
+        arch_lines.append(f"Inspected {len(key_source_files)} source file(s) across {len(file_tree)} repository entries.")
+        return "\n".join(arch_lines)
 
     def _analyze_key_components(self, file_tree, repo_name, project_file_analysis=None):
         """Maps file tree directories and inspected files to component roles"""
         directories = list(set([item['name'].split('/')[0] for item in file_tree if '/' in item['name']] + [item['name'] for item in file_tree if item['type'] == 'tree']))[:10]
-        
+
         role_map = {
             'src': 'Core application logic and module implementation',
             'packages': 'Sub-packages and modular workspace libraries',
@@ -921,7 +1211,7 @@ Do not include any text outside the JSON.
         tree_files = [item['name'].lower() for item in file_tree]
         if 'contributing.md' in tree_files:
             return "Refer to the dedicated `CONTRIBUTING.md` file in the repository root for detailed pull request guidelines."
-        
+
         if readme and readme != "No README found":
             contrib_match = re.search(r'(?i)(?:#+|\*\*|\b)(contributing|contribution|how to contribute)\b(.*?)(?=\n#+|\n\*\*|\Z)', readme, re.DOTALL)
             if contrib_match:
@@ -1094,37 +1384,142 @@ Do not include any text outside the JSON.
 """
         return prompt
 
-    def _merge_deterministic_analysis(self, result, analysis_data):
-        """Attach deterministic repository analysis without spending LLM tokens."""
+    def _format_architecture_value(self, value):
+        """Convert either a string or a structured architecture dict into clean readable text."""
+        if not value:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, list):
+            return "\n".join(self._stringify_item(v) for v in value if self._stringify_item(v))
+        if isinstance(value, dict):
+            lines = []
+            label_map = {
+                "entry_point": "Entry Point",
+                "layers_modules": "Layers / Modules",
+                "key_functions_data_structures": "Key Functions & Data Structures",
+                "data_flow": "Data Flow",
+                "storage_io": "Storage / File I/O",
+                "components": "Components",
+                "notes": "Notes",
+            }
+            for key, raw_val in value.items():
+                label = label_map.get(key, key.replace("_", " ").title())
+                if isinstance(raw_val, list) and raw_val:
+                    lines.append(f"{label}:")
+                    for entry in raw_val:
+                        formatted = self._stringify_item(entry)
+                        if formatted:
+                            lines.append(f"  - {formatted}")
+                elif isinstance(raw_val, dict):
+                    lines.append(f"{label}: {self._stringify_item(raw_val)}")
+                elif raw_val:
+                    lines.append(f"{label}: {raw_val}")
+            return "\n".join(lines).strip()
+        return str(value).strip()
+
+    def _stringify_item(self, item):
+        """Flatten any LLM-returned dict/list item into a clean human-readable string."""
+        if item is None:
+            return ""
+        if isinstance(item, str):
+            return item.strip()
+        if isinstance(item, dict):
+            if "function" in item and ("responsible" in item or "responsibility" in item or "description" in item):
+                desc = item.get("responsible") or item.get("responsibility") or item.get("description")
+                return f"{item['function']}(): {desc}"
+            if "input" in item and "output" in item:
+                return f"{item['input']} → {item['output']}"
+            if "file" in item and ("description" in item or "responsibility" in item or "role" in item):
+                desc = item.get("description") or item.get("responsibility") or item.get("role")
+                return f"{item['file']}: {desc}"
+            # Handle keys like "file/module" + "responsibility"
+            file_key = next((k for k in item if any(w in k.lower() for w in ("file", "module", "path", "component", "name"))), None)
+            desc_key = next((k for k in item if k != file_key and any(w in k.lower() for w in ("resp", "desc", "purpose", "role"))), None)
+            if file_key and desc_key:
+                return f"{item[file_key]}: {item[desc_key]}"
+            return " — ".join(f"{k}: {v}" for k, v in item.items() if v not in (None, "", []))
+        if isinstance(item, list):
+            return ", ".join(self._stringify_item(x) for x in item if self._stringify_item(x))
+        return str(item).strip()
+
+    def _normalize_string_list(self, value):
+        if not value:
+            return []
+        if isinstance(value, str):
+            return [value.strip()] if value.strip() else []
+        if isinstance(value, list):
+            return [s for s in (self._stringify_item(item) for item in value) if s]
+        text = self._stringify_item(value)
+        return [text] if text else []
+
+    def _merge_deterministic_analysis(self, result, analysis_data, chunk_summaries=None):
+        """Merge AI insights with verified code-level languages, dependencies, file roles, and architecture."""
         if not isinstance(result, dict):
             result = {}
 
         key_source_files = analysis_data.get("key_source_files", {})
         config_files = analysis_data.get("config_files", {})
         file_tree = analysis_data.get("file_tree", [])
-        tech_stack = analysis_data.get("tech_stack", []) or ["Software Development"]
-        dependencies = analysis_data.get("dependencies", [])
 
-        # Deterministic project file analysis
+        detected_tech, detected_deps = self._detect_tech_stack_and_dependencies(analysis_data)
+
+        # Normalize LLM list/string fields so the frontend never receives raw objects
+        result["what_it_does"] = self._stringify_item(result.get("what_it_does"))
+        result["core_features"] = self._normalize_string_list(result.get("core_features"))
+        result["core_workflow"] = self._normalize_string_list(result.get("core_workflow"))
+        result["key_components"] = self._normalize_string_list(result.get("key_components"))
+
+        # Merge LLM tech stack with deterministic detections (real items only)
+        llm_tech = self._normalize_string_list(
+            result.get("tech_stack") or (result.get("technical_details") or {}).get("tech_stack") or []
+        )
+        merged_tech = []
+        seen = set()
+        for item in list(detected_tech) + list(llm_tech):
+            clean = str(item or "").strip()
+            if not clean or clean.lower() in {"software development", "unknown", "none"}:
+                continue
+            if clean.lower() not in seen:
+                seen.add(clean.lower())
+                merged_tech.append(clean)
+        tech_stack = merged_tech[:14] or ["General Purpose Code"]
+
+        # Deterministic + AI-enriched file-by-file analysis
         result["project_file_analysis"] = self._extract_project_file_analysis(
-            key_source_files, config_files
+            key_source_files, config_files, chunk_summaries=chunk_summaries
         )
 
         technical = result.setdefault("technical_details", {})
         technical["tech_stack"] = tech_stack
-        technical["dependencies"] = dependencies[:12] if dependencies else ["Core package modules"]
+        technical["dependencies"] = detected_deps[:16] if detected_deps else ["Standard library only (no external packages)"]
         technical["api_endpoints"] = self._extract_api_endpoints(key_source_files)
         technical["env_vars"] = self._extract_env_vars(key_source_files, config_files)
-        
-        if not technical.get("architecture") or technical["architecture"] == "Standard layout.":
-            technical["architecture"] = self._analyze_architecture(
-                file_tree, config_files, tech_stack, key_source_files
-            )
 
-        if not result.get("how_to_run") or result.get("how_to_run") == "Refer to README.":
+        det_arch = self._analyze_architecture(
+            file_tree, config_files, tech_stack, key_source_files
+        )
+        llm_arch = self._format_architecture_value(result.get("architecture") or technical.get("architecture"))
+        if llm_arch and len(llm_arch) > 40 and llm_arch.lower() != "standard layout.":
+            technical["architecture"] = f"{llm_arch}\n\n{det_arch}"
+        else:
+            technical["architecture"] = det_arch
+        # Keep top-level architecture as a formatted string as well
+        result["architecture"] = technical["architecture"]
+        result["tech_stack"] = tech_stack
+
+        llm_run = self._stringify_item(result.get("how_to_run"))
+        if (
+            not llm_run
+            or "refer to readme" in llm_run.lower()
+            or "excluded from analysis" in llm_run.lower()
+            or "detected project entry point" in llm_run.lower()
+        ):
             result["how_to_run"] = self._extract_run_instructions(
                 "", config_files, tech_stack, key_source_files
             )
+        else:
+            result["how_to_run"] = llm_run
 
         if not result.get("contributing_guide") or result.get("contributing_guide") == "Check repo issues.":
             result["contributing_guide"] = self._extract_contributing_guide("", file_tree)
@@ -1132,7 +1527,7 @@ Do not include any text outside the JSON.
         if not result.get("license") or result.get("license") == "Unknown":
             result["license"] = analysis_data.get("license", "Not specified")
 
-        if not result.get("difficulty") or result.get("difficulty") == "Intermediate":
+        if not result.get("difficulty"):
             result["difficulty"] = self._assess_difficulty(file_tree, tech_stack, dependencies)
 
         if not result.get("best_for") or result.get("best_for") == "Developers":

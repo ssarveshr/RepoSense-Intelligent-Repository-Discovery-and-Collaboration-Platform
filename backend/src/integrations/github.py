@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 import re
 from urllib.parse import urlparse
@@ -52,8 +53,23 @@ class GitHubAnalyzer:
         
         raise ValueError("Invalid GitHub repository URL")
     
-    def analyze_github_repo(self, github_url):
+    def analyze_github_repo(self, github_url, progress_callback=None):
         """Analyze a GitHub repository without cloning by inspecting actual codebase files"""
+        def emit(percent, stage, detail=""):
+            if callable(progress_callback):
+                try:
+                    progress_callback(
+                        {
+                            "percent": max(0, min(100, int(percent))),
+                            "stage": stage,
+                            "detail": detail,
+                            "current_chunk": 0,
+                            "total_chunks": 0,
+                        }
+                    )
+                except Exception:
+                    pass
+
         try:
             owner, repo = self.extract_repo_info(github_url)
         except ValueError as e:
@@ -79,11 +95,13 @@ class GitHubAnalyzer:
         }
         
         # Step 1: Get repository metadata
+        emit(4, "Fetching repository metadata...", f"{owner}/{repo}")
         repo_metadata = self._get_repo_metadata(owner, repo)
         result.update(repo_metadata)
         default_branch = repo_metadata.get('default_branch', 'main')
         
         # Step 2: Get README
+        emit(7, "Fetching README and file tree...", f"{owner}/{repo}")
         readme_content = self._get_readme(owner, repo, branch=default_branch)
         result['readme_content'] = readme_content
         
@@ -92,14 +110,22 @@ class GitHubAnalyzer:
         result['file_tree'] = file_tree
         
         # Step 4: Fetch important config files
+        emit(10, "Fetching configuration files...", f"{len(file_tree)} entries found")
         config_files = self._fetch_config_files(owner, repo, file_tree, branch=default_branch)
         result['config_files'] = config_files
         
-        # Step 5: Fetch key source code files for deep file analysis
-        key_source_files = self._fetch_key_source_files(owner, repo, file_tree, branch=default_branch)
+        # Step 5: Fetch key source code files in parallel for fast deep file analysis
+        key_source_files = self._fetch_key_source_files(
+            owner,
+            repo,
+            file_tree,
+            branch=default_branch,
+            progress_callback=emit,
+        )
         result['key_source_files'] = key_source_files
         
         # Step 6: Extract tech stack from configs and source files
+        emit(17, "Extracting tech stack and dependencies...", f"{len(key_source_files)} files fetched")
         result['tech_stack'] = self._extract_tech_stack_from_configs(config_files, key_source_files)
         
         # Step 7: Extract dependencies
@@ -206,20 +232,28 @@ class GitHubAnalyzer:
         tree_files = [item['name'] for item in file_tree if item['type'] == 'blob']
         files_to_fetch = [f for f in important_files if f in tree_files]
         
-        for filename in files_to_fetch:
+        if not files_to_fetch:
+            return config_files
+
+        def _fetch_one(filename):
+            url = f"{self.raw_github_base}/{owner}/{repo}/{branch}/{filename}"
             try:
-                url = f"{self.raw_github_base}/{owner}/{repo}/{branch}/{filename}"
-                response = requests.get(url, timeout=10)
-                
+                response = requests.get(url, timeout=6)
                 if response.status_code == 200:
-                    config_files[filename] = response.text[:5000]
-            except:
-                continue
-        
+                    return filename, response.text[:5000]
+            except Exception:
+                pass
+            return filename, None
+
+        with ThreadPoolExecutor(max_workers=min(8, len(files_to_fetch))) as executor:
+            for filename, content in executor.map(_fetch_one, files_to_fetch):
+                if content is not None:
+                    config_files[filename] = content
+
         return config_files
 
-    def _fetch_key_source_files(self, owner, repo, file_tree, branch='main'):
-        """Fetch raw content for all application source code files across the repository"""
+    def _fetch_key_source_files(self, owner, repo, file_tree, branch='main', progress_callback=None):
+        """Fetch raw content for application source code files concurrently."""
         key_source_files = {}
         
         # Recognized source file extensions
@@ -251,17 +285,36 @@ class GitHubAnalyzer:
         
         # Fetch up to 50 source code files from the repository
         selected_paths = candidate_paths[:50]
-        
-        for filepath in selected_paths:
+        total = len(selected_paths)
+        if total == 0:
+            return key_source_files
+
+        def _fetch_source(filepath):
+            url = f"{self.raw_github_base}/{owner}/{repo}/{branch}/{filepath}"
             try:
-                url = f"{self.raw_github_base}/{owner}/{repo}/{branch}/{filepath}"
-                response = requests.get(url, timeout=10)
+                response = requests.get(url, timeout=6)
                 if response.status_code == 200:
-                    # Fetch up to 8KB per file to perform deep code inspection
-                    key_source_files[filepath] = response.text[:8000]
-            except:
-                continue
-                
+                    return filepath, response.text[:8000]
+            except Exception:
+                pass
+            return filepath, None
+
+        completed = 0
+        with ThreadPoolExecutor(max_workers=min(10, total)) as executor:
+            futures = {executor.submit(_fetch_source, fp): fp for fp in selected_paths}
+            for future in as_completed(futures):
+                completed += 1
+                filepath, content = future.result()
+                if content is not None:
+                    key_source_files[filepath] = content
+                if callable(progress_callback) and (completed == 1 or completed == total or completed % 5 == 0):
+                    pct = 11 + int((completed / total) * 6)
+                    progress_callback(
+                        pct,
+                        f"Fetching source files ({completed}/{total})...",
+                        filepath,
+                    )
+
         return key_source_files
 
     def fetch_code_files_for_audit(self, owner, repo, file_tree, branch='main', max_files=40):
@@ -325,14 +378,23 @@ class GitHubAnalyzer:
         if "Authorization" in self.headers:
             fetch_headers["Authorization"] = self.headers["Authorization"]
 
-        for filepath in selected_paths:
+        if not selected_paths:
+            return code_files
+
+        def _fetch_audit_file(filepath):
+            url = f"{self.raw_github_base}/{owner}/{repo}/{branch}/{filepath}"
             try:
-                url = f"{self.raw_github_base}/{owner}/{repo}/{branch}/{filepath}"
-                response = requests.get(url, headers=fetch_headers, timeout=10)
+                response = requests.get(url, headers=fetch_headers, timeout=6)
                 if response.status_code == 200:
-                    code_files[filepath] = response.text[:25000]
+                    return filepath, response.text[:25000]
             except Exception:
-                continue
+                pass
+            return filepath, None
+
+        with ThreadPoolExecutor(max_workers=min(10, len(selected_paths))) as executor:
+            for filepath, content in executor.map(_fetch_audit_file, selected_paths):
+                if content is not None:
+                    code_files[filepath] = content
 
         return code_files
 

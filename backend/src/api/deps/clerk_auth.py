@@ -82,16 +82,7 @@ async def require_clerk_user(
     authorization: str | None = Header(default=None),
 ) -> ClerkUser:
     if not settings.clerk_jwks_url:
-        token = _extract_bearer_token(authorization)
-        if token:
-            try:
-                unverified = jwt.decode(token, options={"verify_signature": False})
-                user_id = unverified.get("sub", "dev_user")
-                display_name = unverified.get("name") or unverified.get("full_name") or "Local Developer"
-                return ClerkUser(user_id=user_id, display_name=display_name)
-            except Exception:
-                pass
-        return ClerkUser(user_id="dev_user", display_name="Local Developer")
+        raise HTTPException(status_code=503, detail="Authentication is not configured")
 
     token = _extract_bearer_token(authorization)
     if not token:

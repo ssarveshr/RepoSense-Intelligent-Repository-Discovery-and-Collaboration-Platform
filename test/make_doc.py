@@ -17,18 +17,18 @@ def set_cell_margins(cell, top=100, bottom=100, left=150, right=150):
 
 def create_document():
     doc = docx.Document()
-    
+
     # Page Margins
     for section in doc.sections:
         section.top_margin = Inches(0.8)
         section.bottom_margin = Inches(0.8)
         section.left_margin = Inches(0.8)
         section.right_margin = Inches(0.8)
-        
+
     primary_color = RGBColor(15, 76, 129)    # Classic Deep Blue
     accent_color = RGBColor(30, 41, 59)      # Slate Dark
     text_color = RGBColor(51, 51, 51)        # Off-black
-    
+
     # Title
     p_title = doc.add_paragraph()
     p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -37,7 +37,7 @@ def create_document():
     r_title.font.name = "Calibri"
     r_title.font.size = Pt(22)
     r_title.font.color.rgb = primary_color
-    
+
     # Subtitle
     p_sub = doc.add_paragraph()
     p_sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -46,9 +46,9 @@ def create_document():
     r_sub.font.size = Pt(13)
     r_sub.font.italic = True
     r_sub.font.color.rgb = accent_color
-    
+
     doc.add_paragraph().paragraph_format.space_after = Pt(12)
-    
+
     def add_section_header(title):
         p = doc.add_paragraph()
         p.paragraph_format.space_before = Pt(14)
@@ -58,7 +58,7 @@ def create_document():
         r.font.name = "Calibri"
         r.font.size = Pt(15)
         r.font.color.rgb = primary_color
-        
+
         # Add a subtle border or line under heading
         p_line = doc.add_paragraph()
         p_line.paragraph_format.space_before = Pt(0)
@@ -71,7 +71,7 @@ def create_document():
     add_section_header("1. Title of the Invention")
     p = doc.add_paragraph()
     p.add_run("RepoSense: An Intelligent Semantic Repository Discovery, Zero-Clone Architectural Inference, AI-Agent Auditing, and Integrated Developer Collaboration Platform").bold = True
-    
+
     # 2. Inventors
     add_section_header("2. Inventors & Affiliations")
     inventors = [
@@ -89,7 +89,7 @@ def create_document():
     set_cell_background(t_inv.rows[0].cells[1], "0F4C81")
     t_inv.rows[0].cells[0].paragraphs[0].runs[0].font.color.rgb = RGBColor(255, 255, 255)
     t_inv.rows[0].cells[1].paragraphs[0].runs[0].font.color.rgb = RGBColor(255, 255, 255)
-    
+
     for name, aff in inventors:
         row = t_inv.add_row()
         row.cells[0].paragraphs[0].add_run(name).bold = True
@@ -121,7 +121,7 @@ def create_document():
     set_cell_background(prob_table.rows[0].cells[1], "1E293B")
     prob_table.rows[0].cells[0].paragraphs[0].runs[0].font.color.rgb = RGBColor(255, 255, 255)
     prob_table.rows[0].cells[1].paragraphs[0].runs[0].font.color.rgb = RGBColor(255, 255, 255)
-    
+
     problems = [
         ("Vocabulary Mismatch in Discovery", "Developers searching by functional intent fail to locate repositories because search engines match exact keywords rather than semantic concepts."),
         ("High Latency & Disk/Bandwidth Overhead", "Developers must clone full codebases just to evaluate architectural patterns, dependencies, and API endpoints, consuming gigabytes of disk and network bandwidth."),
@@ -154,7 +154,7 @@ def create_document():
               "    R(Q, D_i) = α · S_semantic(Q, D_i) + (1 - α) · log10(1 + Stars(D_i))\n"
               "  where α = 0.75.\n"
               "• Incorporates dynamic name-boosting heuristics (+0.8 exact match, +0.4 partial match) to maintain precise retrieval when specific project names are queried.\n\n")
-              
+
     p.add_run("B. Zero-Clone Deep Multi-File Architectural Inference\n").bold = True
     p.add_run("• Reconstructs remote file trees up to a depth of 500 files via git/trees?recursive=1 without performing git clone or allocating disk storage.\n"
               "• Automatically analyzes dependency manifests (package.json, requirements.txt, Cargo.toml), identifies architectural layout patterns (Full-Stack Decoupled, Monorepo, Microservice), and surfaces:\n"
@@ -187,7 +187,7 @@ def create_document():
     for c in adv_table.rows[0].cells:
         set_cell_background(c, "0F4C81")
         c.paragraphs[0].runs[0].font.color.rgb = RGBColor(255, 255, 255)
-        
+
     advantages = [
         ("Search Relevancy", "Keyword / BM25 lexical matching; vulnerable to vocabulary mismatch", "Dense vector embeddings (all-MiniLM-L6-v2) + ChromaDB: MRR of 0.91 vs. 0.51 (104.7% improvement; P@3: 0.86 vs. 0.42)"),
         ("Codebase Evaluation", "Manual git clone (hundreds of MBs/GBs), manual file inspection", "Zero-Clone multi-file recursive inspection + Llama 3 8B inference: Assessment time reduced from 1.2 min to 18 sec (74% reduction)"),

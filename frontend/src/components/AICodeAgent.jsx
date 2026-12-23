@@ -115,6 +115,10 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
   const [loadingTree, setLoadingTree] = useState(false);
   const [loadingFile, setLoadingFile] = useState('');
   const [explorerError, setExplorerError] = useState('');
+  const [isCloningRepo, setIsCloningRepo] = useState(false);
+  const [wsSearchQuery, setWsSearchQuery] = useState('');
+  const [wsSearchMatches, setWsSearchMatches] = useState([]);
+  const [isSearchingWs, setIsSearchingWs] = useState(false);
 
   // Open Editor Tabs
   const [tabs, setTabs] = useState([
@@ -165,6 +169,8 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
   const gutterRef = useRef(null);
   const terminalEndRef = useRef(null);
   const terminalInputRef = useRef(null);
+  const scanInFlight = useRef(false);
+  const runInFlight = useRef(false);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) || tabs[0],
@@ -222,13 +228,17 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
     setAgentMessages((prev) => [...prev, { id: Date.now() + Math.random(), role, text, ...extra }]);
   };
 
-  // Auto-load repo if navigated with initialRepoUrl
+  // Auto-load repo when navigated with a new initialRepoUrl (including while tab is kept alive)
+  const lastInitialRepoRef = useRef('');
   useEffect(() => {
-    if (initialRepoUrl?.trim()) {
-      loadRepo(initialRepoUrl.trim());
+    const trimmed = initialRepoUrl?.trim();
+    if (trimmed && trimmed !== lastInitialRepoRef.current) {
+      lastInitialRepoRef.current = trimmed;
+      setRepoUrl(trimmed);
+      loadRepo(trimmed);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [initialRepoUrl]);
 
   useEffect(() => {
     if (bottomTab === 'terminal' && bottomOpen) {
@@ -518,6 +528,7 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
     } catch (err) {
       pushMessage('agent', `Audit failed: ${err.message}`);
     } finally {
+      scanInFlight.current = false;
       setIsScanningRepo(false);
     }
   };
@@ -610,6 +621,7 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
         },
       ]);
     } finally {
+      runInFlight.current = false;
       setIsRunning(false);
     }
   };
@@ -698,19 +710,147 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
     pushMessage('agent', `Applied proposed changes to ${activeTab.name} and synced to workspace.`);
   };
 
+  const cloneRepoToWorkspace = async () => {
+    const cleaned = repoUrl.trim();
+    if (!cleaned || isCloningRepo) return;
+    setIsCloningRepo(true);
+    setExplorerError('');
+    try {
+      const res = await fetchFromApi('/api/agent/workspace/clone', {
+        method: 'POST',
+        body: JSON.stringify({
+          session_id: sessionId,
+          github_url: cleaned,
+          branch: repoMeta?.default_branch || null,
+        }),
+      });
+      const data = await res.json();
+      if (data.status !== 'success') {
+        setExplorerError(data.message || 'Clone failed.');
+        pushMessage('agent', `Clone failed: ${data.message || 'Unknown error'}`);
+        return;
+      }
+      if (data.cwd) setTerminalCwd(data.cwd);
+      setBottomOpen(true);
+      setBottomTab('terminal');
+      setTerminalHistory((prev) => [
+        ...prev,
+        {
+          id: Date.now() + Math.random(),
+          command: `git clone --depth 1 ${cleaned}`,
+          cwd: data.cwd || terminalCwd,
+          stdout: `${data.action === 'updated' ? 'Updated' : 'Cloned'} ${data.repo_name} into ${data.workspace_path}`,
+          stderr: '',
+          exit_code: 0,
+          duration_ms: data.duration_ms ?? 0,
+        },
+      ]);
+      pushMessage('agent', `${data.action === 'updated' ? 'Updated' : 'Cloned'} ${data.repo_name} to workspace (${data.duration_ms}ms). Terminal is now inside ${data.repo_name}.`);
+    } catch (err) {
+      setExplorerError(err.message || 'Clone request failed.');
+    } finally {
+      setIsCloningRepo(false);
+    }
+  };
+
+  const createNewFile = async () => {
+    const rawName = window.prompt('New file path (relative to workspace, e.g. src/helper.py):', 'new_file.py');
+    const cleanPath = (rawName || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!cleanPath) return;
+    const ext = cleanPath.split('.').pop()?.toLowerCase();
+    const detectedLang =
+      ext === 'js' || ext === 'jsx' || ext === 'mjs' || ext === 'cjs' ? 'javascript'
+        : ext === 'ts' || ext === 'tsx' ? 'typescript'
+          : ext === 'json' ? 'json'
+            : ext === 'html' ? 'html'
+              : ext === 'css' ? 'css'
+                : ext === 'md' ? 'markdown'
+                  : 'python';
+    const newTab = {
+      id: cleanPath,
+      name: cleanPath.split('/').pop(),
+      path: cleanPath,
+      language: detectedLang,
+      content: '',
+      fromRepo: false,
+    };
+    setTabs((prev) => (prev.some((t) => t.id === cleanPath) ? prev : [...prev, newTab]));
+    setActiveTabId(cleanPath);
+    await syncFileToWorkspace(cleanPath, '');
+    pushMessage('agent', `Created workspace file ${cleanPath}.`);
+  };
+
+  const deleteActiveWorkspaceFile = async () => {
+    if (!activeTab || activeTab.id === SCRATCH_ID) return;
+    if (!window.confirm(`Delete "${activeTab.path}" from the workspace?`)) return;
+    try {
+      const res = await fetchFromApi('/api/agent/workspace/delete', {
+        method: 'POST',
+        body: JSON.stringify({ session_id: sessionId, path: activeTab.path }),
+      });
+      const data = await res.json();
+      if (data.status === 'success') {
+        pushMessage('agent', `Deleted ${activeTab.path} from workspace.`);
+      } else {
+        pushMessage('agent', `Closed ${activeTab.path} (${data.message || 'not yet saved in workspace'}).`);
+      }
+      setTabs((prev) => {
+        const next = prev.filter((t) => t.id !== activeTab.id);
+        if (next.length === 0) {
+          return [{ id: SCRATCH_ID, name: 'scratch.py', path: SCRATCH_ID, language: 'python', content: '', fromRepo: false }];
+        }
+        return next;
+      });
+      setActiveTabId((prevId) => (prevId === activeTab.id ? SCRATCH_ID : prevId));
+    } catch (err) {
+      pushMessage('agent', `Delete failed: ${err.message}`);
+    }
+  };
+
+  const runWorkspaceSearch = async () => {
+    const q = wsSearchQuery.trim();
+    if (!q) {
+      setWsSearchMatches([]);
+      return;
+    }
+    setIsSearchingWs(true);
+    try {
+      const res = await fetchFromApi('/api/agent/workspace/search', {
+        method: 'POST',
+        body: JSON.stringify({ session_id: sessionId, query: q, max_results: 30 }),
+      });
+      const data = await res.json();
+      setWsSearchMatches(Array.isArray(data.matches) ? data.matches : []);
+    } catch {
+      setWsSearchMatches([]);
+    } finally {
+      setIsSearchingWs(false);
+    }
+  };
+
   const handleApplyBugFix = async (bug) => {
-    if (bug.file && repoFiles.some((f) => f.path === bug.file)) {
+    const isRepoFile = Boolean(bug.file && repoFiles.some((f) => f.path === bug.file));
+    if (isRepoFile) {
       await openRepoFile(bug.file, bug.line_number);
     }
     if (bug.suggested_fix) {
+      const targetId = isRepoFile ? bug.file : activeTab.id;
+      let patched = '';
       setTabs((prev) =>
-        prev.map((t) =>
-          t.id === (bug.file && repoFiles.some((f) => f.path === bug.file) ? bug.file : activeTab.id)
-            ? { ...t, content: bug.buggy_code && t.content.includes(bug.buggy_code) ? t.content.replace(bug.buggy_code, bug.suggested_fix) : bug.suggested_fix }
-            : t,
-        ),
+        prev.map((t) => {
+          if (t.id !== targetId) return t;
+          const nextContent =
+            bug.buggy_code && t.content.includes(bug.buggy_code)
+              ? t.content.replace(bug.buggy_code, bug.suggested_fix)
+              : bug.suggested_fix;
+          patched = nextContent;
+          return { ...t, content: nextContent };
+        }),
       );
-      pushMessage('agent', `Applied fix for ${bug.title} in ${bug.file || activeTab.name}.`);
+      if (patched) {
+        syncFileToWorkspace(bug.file || activeFilePath, patched);
+      }
+      pushMessage('agent', `Applied fix for ${bug.title} in ${bug.file || activeTab.name} and synced to workspace.`);
     }
   };
 
@@ -753,6 +893,16 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
 
         <button
           type="button"
+          onClick={cloneRepoToWorkspace}
+          disabled={isCloningRepo || !repoUrl.trim()}
+          className="px-3 py-1.5 rounded-md bg-sky-600/20 hover:bg-sky-600/30 border border-sky-500/35 text-xs font-semibold text-sky-300 disabled:opacity-40 shrink-0"
+          title="Shallow-clone repo into workspace for terminal commands, git, and tests"
+        >
+          {isCloningRepo ? 'Cloning…' : 'Clone to Terminal'}
+        </button>
+
+        <button
+          type="button"
           onClick={scanRepoBugs}
           disabled={isScanningRepo || !repoUrl.trim()}
           className="px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white disabled:opacity-40 shrink-0"
@@ -781,6 +931,17 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
           Save
         </button>
 
+        {activeTab && activeTab.id !== SCRATCH_ID && (
+          <button
+            type="button"
+            onClick={deleteActiveWorkspaceFile}
+            className="px-2 py-1.5 rounded-md bg-zinc-800 hover:bg-red-500/20 border border-zinc-700 hover:border-red-500/30 text-xs font-semibold text-zinc-300 hover:text-red-300 shrink-0"
+            title="Delete active file from workspace"
+          >
+            Delete
+          </button>
+        )}
+
         <button
           type="button"
           onClick={() => runCode()}
@@ -805,18 +966,28 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* LEFT SIDEBAR: REPOSITORY EXPLORER */}
         <aside className="w-60 shrink-0 bg-[#11161d] border-r border-zinc-800 flex flex-col min-h-0">
-          <div className="px-3 py-2 border-b border-zinc-800 flex items-center justify-between">
+          <div className="px-3 py-2 border-b border-zinc-800 flex items-center justify-between gap-2">
             <span className="text-[10px] font-bold uppercase tracking-widest text-zinc-400">
               Explorer
             </span>
-            {repoMeta && (
-              <span className="text-[10px] font-mono text-zinc-500 truncate max-w-[120px]" title={repoMeta.repo_name}>
-                {repoMeta.repo}
-              </span>
-            )}
+            <div className="flex items-center gap-1.5 min-w-0">
+              <button
+                type="button"
+                onClick={createNewFile}
+                className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-[10px] font-semibold text-zinc-200 shrink-0"
+                title="Create new workspace file"
+              >
+                + File
+              </button>
+              {repoMeta && (
+                <span className="text-[10px] font-mono text-zinc-500 truncate max-w-[90px]" title={repoMeta.repo_name}>
+                  {repoMeta.repo}
+                </span>
+              )}
+            </div>
           </div>
 
-          <div className="p-2 border-b border-zinc-800/80">
+          <div className="p-2 border-b border-zinc-800/80 space-y-1.5">
             <input
               type="text"
               value={fileFilter}
@@ -824,6 +995,40 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
               placeholder="Filter files…"
               className="w-full px-2.5 py-1 rounded bg-[#0d1117] border border-zinc-800 text-[11px] text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-indigo-500 select-text"
             />
+            <div className="flex gap-1">
+              <input
+                type="text"
+                value={wsSearchQuery}
+                onChange={(e) => setWsSearchQuery(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && runWorkspaceSearch()}
+                placeholder="Search workspace text…"
+                className="flex-1 min-w-0 px-2 py-1 rounded bg-[#0d1117] border border-zinc-800 text-[11px] text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-sky-500 select-text"
+              />
+              <button
+                type="button"
+                onClick={runWorkspaceSearch}
+                disabled={isSearchingWs}
+                className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-[10px] font-semibold text-zinc-300 shrink-0"
+              >
+                {isSearchingWs ? '…' : 'Find'}
+              </button>
+            </div>
+            {wsSearchMatches.length > 0 && (
+              <div className="max-h-28 overflow-y-auto space-y-0.5 pt-1 border-t border-zinc-800/70">
+                {wsSearchMatches.map((m, idx) => (
+                  <button
+                    key={`${m.path}:${m.line_number}:${idx}`}
+                    type="button"
+                    onClick={() => openRepoFile(m.path, m.line_number)}
+                    className="w-full text-left px-1.5 py-1 rounded hover:bg-zinc-800/80 text-[10px] font-mono"
+                    title={m.line}
+                  >
+                    <span className="text-sky-300">{m.path}:{m.line_number}</span>
+                    <span className="block text-zinc-500 truncate">{m.line}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">

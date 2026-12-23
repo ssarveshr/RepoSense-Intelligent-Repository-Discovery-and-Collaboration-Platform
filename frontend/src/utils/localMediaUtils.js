@@ -10,14 +10,20 @@ export function mapPermissionError(error) {
 }
 
 export function buildMediaConstraints(cameraId = '', micId = '') {
+  const hdVideo = {
+    width: { ideal: 1280 },
+    height: { ideal: 720 },
+    frameRate: { ideal: 30, max: 30 },
+  };
   const video = cameraId
-    ? { deviceId: { exact: cameraId } }
-    : { facingMode: 'user' };
+    ? { deviceId: { exact: cameraId }, ...hdVideo }
+    : { facingMode: 'user', ...hdVideo };
   const audio = micId
     ? { deviceId: { exact: micId } }
     : {
         echoCancellation: true,
         noiseSuppression: true,
+        autoGainControl: true,
       };
 
   return { video, audio };
@@ -25,7 +31,7 @@ export function buildMediaConstraints(cameraId = '', micId = '') {
 
 /**
  * Request camera/mic with mobile-friendly fallbacks:
- * both → video only → audio only.
+ * HD both → basic both → video only → audio only.
  */
 export async function getUserMediaWithFallback(getUserMedia, cameraId = '', micId = '') {
   const { video, audio } = buildMediaConstraints(cameraId, micId);

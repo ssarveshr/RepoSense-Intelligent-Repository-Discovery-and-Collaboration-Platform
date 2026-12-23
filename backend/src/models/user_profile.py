@@ -1,25 +1,41 @@
-import uuid
-from typing import Optional, List
-from pydantic import BaseModel
-from sqlalchemy import Column, String
+import json
+from typing import Optional
+
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import String, Text
+from sqlalchemy.orm import Mapped, mapped_column
+
 from src.db import Base
 
 
 class UserProfile(Base):
     __tablename__ = "user_profiles"
 
-    id = Column(String(64), primary_key=True, default=lambda: str(uuid.uuid4()))
-    clerk_user_id = Column(String(64), unique=True, index=True, nullable=False)
-    bio = Column(String(512), nullable=True)
-    skills_json = Column(String(1024), nullable=True)
+    clerk_user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    bio: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    skills_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
-
-class UserProfileUpdate(BaseModel):
-    bio: Optional[str] = None
-    skills: List[str] = []
+    @property
+    def skills(self) -> list[str]:
+        if not self.skills_json:
+            return []
+        try:
+            parsed = json.loads(self.skills_json)
+            if isinstance(parsed, list):
+                return [str(item).strip() for item in parsed if str(item).strip()]
+        except json.JSONDecodeError:
+            pass
+        return []
 
 
 class UserProfileResponse(BaseModel):
     clerk_user_id: str
     bio: Optional[str] = None
-    skills: List[str] = []
+    skills: list[str] = Field(default_factory=list)
+
+
+class UserProfileUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    bio: Optional[str] = Field(default=None, max_length=2000)
+    skills: Optional[list[str]] = Field(default=None, max_length=50)

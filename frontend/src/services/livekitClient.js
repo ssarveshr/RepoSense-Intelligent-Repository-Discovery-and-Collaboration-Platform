@@ -1,4 +1,4 @@
-import { Room, RoomEvent, Track, ConnectionState } from 'livekit-client';
+import { Room, RoomEvent, Track, ConnectionState, VideoPresets } from 'livekit-client';
 import { RemoteAudioPlayback } from './remoteAudioPlayback.js';
 
 const CHAT_TOPIC = 'reposense-chat';
@@ -265,9 +265,20 @@ export class LiveKitSession {
     if (videoTrack) {
       const existingVideo = this.room.localParticipant.getTrackPublication(Track.Source.Camera);
       if (!existingVideo) {
+        if ('contentHint' in videoTrack) {
+          videoTrack.contentHint = 'motion';
+        }
         await this.room.localParticipant.publishTrack(videoTrack, {
           source: Track.Source.Camera,
           name: 'camera',
+          videoCodec: 'vp8',
+          simulcast: true,
+          videoEncoding: {
+            maxBitrate: 1_500_000,
+            maxFramerate: 30,
+          },
+          videoSimulcastLayers: [VideoPresets.h360, VideoPresets.h180],
+          degradationPreference: 'maintain-framerate',
         });
       }
       const videoPub = this.room.localParticipant.getTrackPublication(Track.Source.Camera);
@@ -297,7 +308,23 @@ export class LiveKitSession {
   }
 
   async connect({ livekitUrl, token, localStream }) {
-    this.room = new Room({ adaptiveStream: true, dynacast: true });
+    // Disable adaptiveStream because video tiles bind raw MediaStream via srcObject
+    // rather than track.attach(), which otherwise causes LiveKit to serve blurry low layers.
+    this.room = new Room({
+      adaptiveStream: false,
+      dynacast: true,
+      videoCaptureDefaults: {
+        resolution: VideoPresets.h720.resolution,
+      },
+      publishDefaults: {
+        videoCodec: 'vp8',
+        simulcast: true,
+        videoEncoding: {
+          maxBitrate: 1_500_000,
+          maxFramerate: 30,
+        },
+      },
+    });
 
     const notify = (activeSpeakerIdentities) => {
       if (activeSpeakerIdentities) {
@@ -420,14 +447,31 @@ export class LiveKitSession {
 
   async startScreenShare() {
     if (!this.room) return false;
-    const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      video: {
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+        frameRate: { ideal: 15, max: 30 },
+      },
+      audio: false,
+    });
     const track = stream.getVideoTracks()[0];
     if (!track) return false;
+    if ('contentHint' in track) {
+      track.contentHint = 'detail';
+    }
 
     this._screenTrack = track;
     await this.room.localParticipant.publishTrack(track, {
       source: Track.Source.ScreenShare,
       name: 'screen',
+      videoCodec: 'vp8',
+      simulcast: false,
+      videoEncoding: {
+        maxBitrate: 2_500_000,
+        maxFramerate: 15,
+      },
+      degradationPreference: 'maintain-resolution',
     });
 
     track.onended = () => {

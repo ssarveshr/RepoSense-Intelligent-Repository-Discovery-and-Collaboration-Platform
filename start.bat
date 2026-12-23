@@ -1,20 +1,38 @@
+
 @echo off
+setlocal
+
+cd /d "%~dp0"
+
 echo ==========================================
-echo Starting RepoSense Platform
+echo       RepoSense Development Launcher
 echo ==========================================
+echo.
 
-echo Starting Ollama...
-start "RepoSense Ollama" cmd /c "ollama run qwen2.5-coder:3b"
+where python >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] Python not found.
+    pause
+    exit /b 1
+)
 
-echo Starting Backend Server...
-start "RepoSense Backend" cmd /c "cd backend && py -m src.main"
+where npm >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] Node.js/npm not found.
+    pause
+    exit /b 1
+)
 
-echo Starting Frontend Server...
-start "RepoSense Frontend" cmd /c "cd frontend && npm install && npm run dev"
+if not exist "scripts\dev_tunnels.py" (
+    echo [ERROR] scripts\dev_tunnels.py not found.
+    pause
+    exit /b 1
+)
+
+python scripts\dev_tunnels.py %*
 
 echo.
-echo Servers are starting in separate windows.
-echo - Backend API will be available at http://localhost:8000
-echo - Frontend App will be available at http://localhost:5173
-echo.
+echo RepoSense launcher stopped.
 pause
+
+endlocal
