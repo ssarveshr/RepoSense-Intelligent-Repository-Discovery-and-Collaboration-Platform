@@ -157,4 +157,5 @@ Maintainer: @ssarveshr
 
 ---
 
-Built for the future of repository discovery.
+Built for the future of repository discovery..
+
