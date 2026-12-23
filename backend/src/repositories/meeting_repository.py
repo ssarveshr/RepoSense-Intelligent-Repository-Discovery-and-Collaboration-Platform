@@ -5,13 +5,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from src.models.meeting import (
-    Meeting,
-    MeetingStatus,
-    Participant,
-    ParticipantRole,
-    normalize_meeting_id_input,
-)
+from src.models.meeting import Meeting, MeetingStatus, Participant, ParticipantRole, normalize_meeting_id_input
 
 
 class MeetingRepository:
@@ -44,7 +38,6 @@ class MeetingRepository:
             repository_name=repository_name,
             repository_url=repository_url,
             status=MeetingStatus.scheduled.value,
-            created_at=datetime.now(timezone.utc),
         )
         host_participant = Participant(
             meeting=meeting,
@@ -55,8 +48,6 @@ class MeetingRepository:
         self.session.add(meeting)
         self.session.add(host_participant)
         await self.session.flush()
-        await self.session.refresh(meeting, attribute_names=["created_at"])
-        # Load participants without refreshing away other attributes.
         await self.session.refresh(meeting, attribute_names=["participants"])
         return meeting
 

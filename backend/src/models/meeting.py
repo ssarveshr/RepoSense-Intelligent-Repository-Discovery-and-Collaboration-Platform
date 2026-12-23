@@ -1,4 +1,3 @@
-
 import enum
 import hashlib
 import secrets
@@ -27,7 +26,7 @@ class ParticipantRole(str, enum.Enum):
 
 
 def _generate_short_code() -> str:
-    """Generate a human-readable RepoSense Meeting ID."""
+    """Human-readable RepoSense Meeting ID (e.g. RS-7K4P92)."""
     alphabet = string.ascii_uppercase + string.digits
     for char in "O0I1":
         alphabet = alphabet.replace(char, "")
@@ -36,21 +35,16 @@ def _generate_short_code() -> str:
 
 
 def normalize_meeting_id_input(identifier: str) -> str:
-    """Normalize user-entered meeting IDs."""
+    """Normalize user-entered meeting IDs for lookup (case-insensitive)."""
     cleaned = identifier.strip().upper().replace(" ", "")
-
     if cleaned.startswith("RS-"):
         return cleaned
-
     if cleaned.startswith("RS") and len(cleaned) > 2:
         return f"RS-{cleaned[2:].lstrip('-')}"
-
     if len(cleaned.replace("-", "")) == 8 and "-" in cleaned:
         return cleaned
-
     if len(cleaned.replace("-", "")) == 8:
         return f"{cleaned[:4]}-{cleaned[4:]}"
-
     return cleaned
 
 
@@ -62,10 +56,7 @@ def hash_participant_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def verify_participant_token(
-    token: str | None,
-    token_hash: str | None,
-) -> bool:
+def verify_participant_token(token: str | None, token_hash: str | None) -> bool:
     if not token or not token_hash:
         return False
     return hash_participant_token(token) == token_hash
@@ -74,72 +65,21 @@ def verify_participant_token(
 class Meeting(Base):
     __tablename__ = "meetings"
 
-    id: Mapped[str] = mapped_column(
-        String(36),
-        primary_key=True,
-        default=lambda: str(uuid.uuid4()),
-    )
-
-    short_code: Mapped[str] = mapped_column(
-        String(32),
-        unique=True,
-        index=True,
-        default=_generate_short_code,
-    )
-
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    short_code: Mapped[str] = mapped_column(String(32), unique=True, index=True, default=_generate_short_code)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     host_display_name: Mapped[str] = mapped_column(String(255), nullable=False)
-
-    host_clerk_user_id: Mapped[Optional[str]] = mapped_column(
-        String(64), nullable=True, index=True
-    )
-
-    passcode_hash: Mapped[Optional[str]] = mapped_column(
-        String(255), nullable=True
-    )
-
-    status: Mapped[str] = mapped_column(
-        String(32),
-        nullable=False,
-        default=MeetingStatus.scheduled.value,
-    )
-
-    max_participants: Mapped[int] = mapped_column(
-        Integer,
-        nullable=False,
-        default=0,
-    )
-
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        default=datetime.utcnow,
-        server_default=func.now(),
-        nullable=False,
-    )
-
-    expires_at: Mapped[Optional[datetime]] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
-
-    ended_at: Mapped[Optional[datetime]] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
-
-    empty_since: Mapped[Optional[datetime]] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
-
-    repository_owner: Mapped[Optional[str]] = mapped_column(
-        String(255), nullable=True
-    )
-
-    repository_name: Mapped[Optional[str]] = mapped_column(
-        String(255), nullable=True
-    )
-
-    repository_url: Mapped[Optional[str]] = mapped_column(
-        String(2048), nullable=True
-    )
+    host_clerk_user_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    passcode_hash: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default=MeetingStatus.scheduled.value)
+    max_participants: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    empty_since: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    repository_owner: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    repository_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    repository_url: Mapped[Optional[str]] = mapped_column(String(2048), nullable=True)
 
     participants: Mapped[list["Participant"]] = relationship(
         "Participant",
@@ -151,54 +91,27 @@ class Meeting(Base):
 class Participant(Base):
     __tablename__ = "participants"
 
-    id: Mapped[str] = mapped_column(
-        String(36),
-        primary_key=True,
-        default=lambda: str(uuid.uuid4()),
-    )
-
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     meeting_id: Mapped[str] = mapped_column(
         String(36),
         ForeignKey("meetings.id", ondelete="CASCADE"),
         nullable=False,
     )
-
     display_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[str] = mapped_column(String(32), nullable=False, default=ParticipantRole.participant.value)
+    joined_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    left_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    leave_token_hash: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
 
-    role: Mapped[str] = mapped_column(
-        String(32),
-        nullable=False,
-        default=ParticipantRole.participant.value,
-    )
-
-    joined_at: Mapped[Optional[datetime]] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
-
-    left_at: Mapped[Optional[datetime]] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
-
-    leave_token_hash: Mapped[Optional[str]] = mapped_column(
-        String(255), nullable=True
-    )
-
-    meeting: Mapped["Meeting"] = relationship(
-        "Meeting",
-        back_populates="participants",
-    )
+    meeting: Mapped["Meeting"] = relationship("Meeting", back_populates="participants")
 
 
 class MeetingCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: str = Field(..., min_length=1, max_length=255)
-    host_display_name: Optional[str] = Field(
-        default=None, min_length=1, max_length=255
-    )
-    passcode: Optional[str] = Field(
-        default=None, min_length=4, max_length=64
-    )
+    host_display_name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    passcode: Optional[str] = Field(default=None, min_length=4, max_length=64)
     max_participants: int = Field(default=0, ge=0, le=100)
     expires_at: Optional[datetime] = None
     repository_owner: Optional[str] = None
@@ -304,9 +217,7 @@ class MeetingInvitationsResponse(BaseModel):
 
     meeting_id: str
     short_code: Optional[str] = None
-    recipients: list[MeetingInvitationResultRecipient] = Field(
-        default_factory=list
-    )
+    recipients: list[MeetingInvitationResultRecipient] = Field(default_factory=list)
 
 
 class ProfileStatsResponse(BaseModel):
