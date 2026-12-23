@@ -13,7 +13,12 @@ function parseHostname(rawUrl) {
 }
 
 function resolveAllowedHosts(env) {
-  const hosts = new Set(['localhost', '127.0.0.1', '.trycloudflare.com'])
+  const hosts = new Set([
+    'localhost',
+    '127.0.0.1',
+    '.ts.net',
+    '.trycloudflare.com',
+  ])
 
   const frontendHost = parseHostname(env.VITE_FRONTEND_BASE_URL)
   if (frontendHost) {

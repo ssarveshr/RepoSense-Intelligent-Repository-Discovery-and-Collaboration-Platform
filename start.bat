@@ -29,7 +29,7 @@ if not exist "scripts\dev_tunnels.py" (
     exit /b 1
 )
 
-python scripts\dev_tunnels.py
+python scripts\dev_tunnels.py %*
 
 echo.
 echo RepoSense launcher stopped.

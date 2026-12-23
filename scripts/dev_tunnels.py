@@ -1,16 +1,16 @@
-
+import json
 import os
 import re
 import sys
 import time
 import queue
 import shutil
-import signal
 import socket
 import threading
 import subprocess
 import webbrowser
 from pathlib import Path
+from urllib.parse import urlparse
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -24,9 +24,15 @@ FRONTEND_ENV = FRONTEND_DIR / ".env"
 BACKEND_PORT = 8000
 FRONTEND_PORT = 5173
 
-URL_PATTERN = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+TAILSCALE_FRONTEND_HTTPS_PORT = 443
+TAILSCALE_BACKEND_HTTPS_PORT = 8443
+
+CLOUDFLARE_URL_PATTERN = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
 
 processes = []
+process_names = {}
+active_tailscale_exe = None
+tailscale_funnel_ports = []
 
 
 def log(message):
@@ -88,6 +94,129 @@ def wait_for_port(port, process, timeout=90):
     raise TimeoutError(f"Port {port} did not become available.")
 
 
+def wait_for_dns(url, timeout=30):
+    """Wait until a tunnel hostname resolves in DNS before opening a browser."""
+
+    hostname = urlparse(url).hostname
+    if not hostname:
+        return False
+
+    deadline = time.time() + timeout
+
+    while time.time() < deadline:
+        try:
+            socket.getaddrinfo(hostname, 443)
+            return True
+        except socket.gaierror:
+            time.sleep(1)
+
+    return False
+
+
+def tailscale_executable():
+    """Locate the Tailscale CLI on PATH or standard Windows install location."""
+
+    exe = shutil.which("tailscale")
+    if exe:
+        return exe
+
+    if os.name == "nt":
+        candidates = [
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Tailscale" / "tailscale.exe",
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Tailscale" / "tailscale.exe",
+        ]
+        for candidate in candidates:
+            if candidate.exists():
+                return str(candidate)
+
+    raise RuntimeError(
+        "Tailscale CLI was not found.\n"
+        "Install Tailscale from https://tailscale.com/download (or run: winget install Tailscale.Tailscale),\n"
+        "sign in, and enable MagicDNS + HTTPS certificates in your Tailscale admin console.\n"
+        "To temporarily use Cloudflare instead, run: start.bat --cloudflare"
+    )
+
+
+def get_tailscale_dns_name(tailscale_exe):
+    """Return this machine's permanent Tailscale MagicDNS hostname (no trailing dot)."""
+
+    result = subprocess.run(
+        [tailscale_exe, "status", "--json"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(
+            f"Could not query Tailscale status: {detail or 'unknown error'}\n"
+            "Make sure the Tailscale app is running and signed in."
+        )
+
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Invalid JSON from 'tailscale status --json': {exc}")
+
+    backend_state = data.get("BackendState", "")
+    if backend_state != "Running":
+        raise RuntimeError(
+            f"Tailscale is not connected (state: {backend_state or 'unknown'}).\n"
+            "Open the Tailscale app, sign in, and make sure it shows Connected."
+        )
+
+    dns_name = (data.get("Self") or {}).get("DNSName", "").rstrip(".")
+    if not dns_name:
+        raise RuntimeError(
+            "Tailscale did not return a MagicDNS hostname.\n"
+            "Enable MagicDNS and HTTPS Certificates under DNS in https://login.tailscale.com/admin/dns"
+        )
+
+    return dns_name
+
+
+def enable_tailscale_funnel(tailscale_exe, name, https_port, local_port):
+    """Expose a local port publicly via Tailscale Funnel on the given HTTPS port."""
+
+    command = [
+        tailscale_exe,
+        "funnel",
+        "--bg",
+        f"--https={https_port}",
+        f"http://127.0.0.1:{local_port}",
+    ]
+
+    log(f"[FUNNEL] Enabling {name} funnel: https://:{https_port} -> http://127.0.0.1:{local_port}")
+
+    # Run interactively (inherited stdout/stderr) so any one-time Tailscale
+    # Funnel approval URL is immediately visible to the user.
+    result = subprocess.run(command)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Failed to enable Tailscale Funnel for {name} (port {https_port}).\n"
+            "If this is your first time using Funnel, enable HTTPS Certificates and Funnel "
+            "in https://login.tailscale.com/admin/dns (or visit the link printed above)."
+        )
+
+    tailscale_funnel_ports.append(https_port)
+
+
+def disable_tailscale_funnels():
+    if not active_tailscale_exe or not tailscale_funnel_ports:
+        return
+
+    for https_port in reversed(tailscale_funnel_ports):
+        log(f"[FUNNEL] Turning off port {https_port}...")
+        subprocess.run(
+            [active_tailscale_exe, "funnel", f"--https={https_port}", "off"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    tailscale_funnel_ports.clear()
+
+
 def cloudflared_command():
     cloudflared = shutil.which("cloudflared")
 
@@ -118,10 +247,11 @@ def start_process(name, command, cwd):
 
     process = subprocess.Popen(command, **kwargs)
     processes.append(process)
+    process_names[process] = name
     return process
 
 
-def start_tunnel(name, port):
+def start_cloudflare_tunnel(name, port):
     command = cloudflared_command() + [
         "tunnel",
         "--no-autoupdate",
@@ -143,6 +273,7 @@ def start_tunnel(name, port):
 
     process = subprocess.Popen(command, **kwargs)
     processes.append(process)
+    process_names[process] = f"{name} tunnel"
 
     output_queue = queue.Queue()
 
@@ -167,7 +298,7 @@ def start_tunnel(name, port):
         except queue.Empty:
             continue
 
-        match = URL_PATTERN.search(line)
+        match = CLOUDFLARE_URL_PATTERN.search(line)
 
         if match:
             return match.group(0)
@@ -196,74 +327,24 @@ def stop_process(process):
 def stop_all():
     log("\n[STOP] Shutting down RepoSense...")
 
+    disable_tailscale_funnels()
+
     for process in reversed(processes):
         stop_process(process)
 
     processes.clear()
+    process_names.clear()
 
     log("[OK] All RepoSense processes stopped.")
 
 
-def main():
-    if not BACKEND_ENV.exists() or not FRONTEND_ENV.exists():
-        raise FileNotFoundError(
-            "backend/.env or frontend/.env is missing."
-        )
-
-    if not (FRONTEND_DIR / "node_modules").exists():
-        raise FileNotFoundError(
-            "Frontend dependencies missing. Run npm install first."
-        )
-
-    log("=" * 55)
-    log("          REPOSENSE DEVELOPMENT LAUNCHER")
-    log("=" * 55)
-
-    # 1. Start local applications.
-    backend = start_process(
-        "Backend",
-                [
-            sys.executable, "-m", "uvicorn",
-            "src.main:app",
-            "--host", "0.0.0.0",
-            "--port", "8000",
-            "--log-level", "debug"
-        ],
-        BACKEND_DIR,
-    )
-
-    frontend = start_process(
-        "Frontend",
-        [
-            "cmd",
-            "/c",
-            "npm",
-            "run",
-            "dev",
-            "--",
-            "--host",
-            "0.0.0.0",
-            "--strictPort",
-        ],
-        FRONTEND_DIR,
-    )
-
-    log("[WAIT] Waiting for local servers...")
-
-    wait_for_port(BACKEND_PORT, backend)
-    wait_for_port(FRONTEND_PORT, frontend)
-
-    # 2. Create both Quick Tunnels.
-    frontend_url = start_tunnel("FRONTEND", FRONTEND_PORT)
-    backend_url = start_tunnel("BACKEND", BACKEND_PORT)
-
-    # 3. Update environment files.
+def apply_env_urls(frontend_url, backend_url):
     log("\n[ENV] Updating environment files...")
 
     update_env(BACKEND_ENV, {
         "FRONTEND_BASE_URL": frontend_url,
         "API_BASE_URL": backend_url,
-        "CORS_ORIGINS": f"http://localhost:5173,{frontend_url}",
+        "CORS_ORIGINS": f"http://localhost:{FRONTEND_PORT},{frontend_url}",
         "GITHUB_OAUTH_REDIRECT_URI":
             f"{backend_url}/api/github/oauth/callback",
     })
@@ -275,15 +356,8 @@ def main():
 
     log("[OK] Backend and frontend .env updated.")
 
-    # 4. Restart applications to load the new environment.
-    log("\n[RESTART] Restarting applications with updated URLs...")
 
-    stop_process(backend)
-    stop_process(frontend)
-
-    processes.remove(backend)
-    processes.remove(frontend)
-
+def start_local_apps():
     backend = start_process(
         "Backend",
         [sys.executable, "-m", "src.main"],
@@ -304,47 +378,149 @@ def main():
             "--strictPort",
         ],
         FRONTEND_DIR,
-    )   
+    )
 
+    log("[WAIT] Waiting for local servers...")
     wait_for_port(BACKEND_PORT, backend)
     wait_for_port(FRONTEND_PORT, frontend)
 
-    # 5. Display URLs.
-    callback_url = (
-        f"{backend_url}/api/github/oauth/callback"
-    )
+    return backend, frontend
+
+
+def print_summary(provider_label, frontend_url, backend_url):
+    callback_url = f"{backend_url}/api/github/oauth/callback"
 
     log("\n" + "=" * 55)
-    log("              REPOSENSE IS READY")
+    log(f"       REPOSENSE IS READY ({provider_label})")
     log("=" * 55)
 
-    log(f"\nLOCAL:")
+    log("\nLOCAL:")
     log(f"Frontend : http://localhost:{FRONTEND_PORT}")
     log(f"Backend  : http://localhost:{BACKEND_PORT}")
 
-    log(f"\nPUBLIC TUNNELS:")
+    log(f"\nPUBLIC ({provider_label}):")
     log(f"Frontend : {frontend_url}")
     log(f"Backend  : {backend_url}")
 
-    log(f"\nGITHUB OAUTH CALLBACK (UPDATE MANUALLY):")
-    log(callback_url)
+    if provider_label == "TAILSCALE FUNNEL":
+        log("\nNOTE: These Tailscale URLs stay the same across restarts!")
+        log("You only need to set GitHub OAuth & Clerk origins ONCE:")
+    else:
+        log("\nGITHUB OAUTH CALLBACK (UPDATE MANUALLY):")
 
-    log("\nCLERK:")
-    log("Add the frontend tunnel URL to your allowed origins.")
+    log(f"GitHub OAuth Callback : {callback_url}")
+    log(f"Clerk Allowed Origin  : {frontend_url}")
 
-    log("\n[OPEN] Opening frontend in your browser...")
-    webbrowser.open(frontend_url)
 
+def monitor_processes():
     log("\n[RUNNING] RepoSense is running.")
     log("[INFO] Press CTRL+C in this terminal to stop everything.")
 
     while True:
         for process in processes:
-            if process.poll() is not None:
+            exit_code = process.poll()
+            if exit_code is not None:
+                name = process_names.get(process, "RepoSense process")
                 raise RuntimeError(
-                    "A RepoSense process stopped unexpectedly."
+                    f"{name} stopped unexpectedly (exit code {exit_code})."
                 )
         time.sleep(2)
+
+
+def run_with_tailscale():
+    global active_tailscale_exe
+
+    active_tailscale_exe = tailscale_executable()
+    dns_name = get_tailscale_dns_name(active_tailscale_exe)
+
+    frontend_url = f"https://{dns_name}"
+    backend_url = f"https://{dns_name}:{TAILSCALE_BACKEND_HTTPS_PORT}"
+
+    # Write permanent URLs BEFORE starting servers — no restart loop needed.
+    apply_env_urls(frontend_url, backend_url)
+
+    start_local_apps()
+
+    enable_tailscale_funnel(
+        active_tailscale_exe,
+        "FRONTEND",
+        TAILSCALE_FRONTEND_HTTPS_PORT,
+        FRONTEND_PORT,
+    )
+    enable_tailscale_funnel(
+        active_tailscale_exe,
+        "BACKEND",
+        TAILSCALE_BACKEND_HTTPS_PORT,
+        BACKEND_PORT,
+    )
+
+    print_summary("TAILSCALE FUNNEL", frontend_url, backend_url)
+
+    log("\n[OPEN] Opening frontend in your browser...")
+    webbrowser.open(frontend_url)
+
+    monitor_processes()
+
+
+def run_with_cloudflare():
+    backend, frontend = start_local_apps()
+
+    frontend_url = start_cloudflare_tunnel("FRONTEND", FRONTEND_PORT)
+    backend_url = start_cloudflare_tunnel("BACKEND", BACKEND_PORT)
+
+    apply_env_urls(frontend_url, backend_url)
+
+    log("\n[RESTART] Restarting applications with updated URLs...")
+    stop_process(backend)
+    stop_process(frontend)
+    processes.remove(backend)
+    processes.remove(frontend)
+    process_names.pop(backend, None)
+    process_names.pop(frontend, None)
+
+    start_local_apps()
+
+    print_summary("CLOUDFLARE TUNNEL", frontend_url, backend_url)
+
+    log("\n[WAIT] Checking tunnel DNS before opening browser...")
+    if wait_for_dns(frontend_url, timeout=30):
+        log("[OPEN] Opening frontend tunnel in your browser...")
+        webbrowser.open(frontend_url)
+    else:
+        log(f"[WARN] Tunnel DNS did not resolve yet ({frontend_url}).")
+        log("[INFO] Try flushing DNS (ipconfig /flushdns) or wait a moment.")
+        log(f"[OPEN] Opening local frontend instead: http://localhost:{FRONTEND_PORT}")
+        webbrowser.open(f"http://localhost:{FRONTEND_PORT}")
+
+    monitor_processes()
+
+
+def main():
+    if not BACKEND_ENV.exists() or not FRONTEND_ENV.exists():
+        raise FileNotFoundError(
+            "backend/.env or frontend/.env is missing."
+        )
+
+    if not (FRONTEND_DIR / "node_modules").exists():
+        raise FileNotFoundError(
+            "Frontend dependencies missing. Run npm install first."
+        )
+
+    args = {arg.lower() for arg in sys.argv[1:]}
+    provider = os.environ.get("TUNNEL_PROVIDER", "tailscale").strip().lower()
+    if "--cloudflare" in args:
+        provider = "cloudflare"
+    elif "--tailscale" in args:
+        provider = "tailscale"
+
+    log("=" * 55)
+    log(f"    REPOSENSE DEVELOPMENT LAUNCHER ({provider.upper()})")
+    log("=" * 55)
+
+    if provider == "cloudflare":
+        run_with_cloudflare()
+    else:
+        run_with_tailscale()
 
 
 if __name__ == "__main__":
