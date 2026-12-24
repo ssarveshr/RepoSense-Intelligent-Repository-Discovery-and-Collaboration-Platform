@@ -34,7 +34,7 @@ function getLangDot(lang) {
   switch (lang) {
     case 'python': return 'bg-sky-400';
     case 'javascript': return 'bg-amber-400';
-    case 'typescript': return 'bg-blue-400';
+    case 'typescript': return 'bg-[#8a929d]';
     case 'json': return 'bg-lime-400';
     case 'html': return 'bg-orange-400';
     case 'css': return 'bg-pink-400';
@@ -52,9 +52,9 @@ function FileTreeNode({ node, depth, expandedDirs, onToggleDir, activePath, onSe
           type="button"
           onClick={() => onToggleDir(node.path)}
           style={{ paddingLeft: `${depth * 12 + 8}px` }}
-          className="w-full flex items-center gap-1.5 py-1 pr-2 text-left text-xs text-zinc-300 hover:bg-zinc-800/80 rounded transition-colors"
+          className="w-full flex items-center gap-1.5 py-1 pr-2 text-left text-[13px] text-zinc-300 hover:bg-[#34373c]/80 rounded transition-colors"
         >
-          <span className="text-[10px] text-zinc-500 w-3 shrink-0">{isExpanded ? '▾' : '▸'}</span>
+          <span className="text-[13px] text-zinc-500 w-3 shrink-0">{isExpanded ? '▾' : '▸'}</span>
           <svg className="w-3.5 h-3.5 text-zinc-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" />
           </svg>
@@ -84,18 +84,18 @@ function FileTreeNode({ node, depth, expandedDirs, onToggleDir, activePath, onSe
       type="button"
       onClick={() => onSelectFile(node.path)}
       style={{ paddingLeft: `${depth * 12 + 22}px` }}
-      className={`w-full flex items-center justify-between gap-2 py-1 pr-2 text-left text-xs rounded transition-colors ${
+      className={`w-full flex items-center justify-between gap-2 py-1 pr-2 text-left text-[13px] rounded transition-colors ${
         isActive
-          ? 'bg-indigo-500/20 text-indigo-200 border-l-2 border-indigo-400'
-          : 'text-zinc-400 hover:bg-zinc-800/70 hover:text-zinc-200'
+          ? 'bg-[#454b53] text-[#ffffff] border-l-2 border-[#647f99]'
+          : 'text-zinc-400 hover:bg-[#34373c]/70 hover:text-zinc-200'
       }`}
     >
       <span className="flex items-center gap-1.5 min-w-0">
         <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${getLangDot(node.language)}`} />
-        <span className="truncate font-mono text-[11px]">{node.name}</span>
+        <span className="truncate font-mono text-[13px]">{node.name}</span>
       </span>
       {bugCount > 0 && (
-        <span className="px-1.5 py-0.2 rounded-full bg-red-500/20 text-red-300 text-[10px] font-bold shrink-0">
+        <span className="px-1.5 py-0.2 rounded-full bg-[#493b3d] text-[#d1b4b6] text-[13px] font-bold shrink-0">
           {bugCount}
         </span>
       )}
@@ -135,8 +135,12 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
   const [highlightLine, setHighlightLine] = useState(null);
 
   // Bottom Panel State
-  const [bottomTab, setBottomTab] = useState('problems'); // 'problems' | 'terminal' | 'diff'
+  const [bottomTab, setBottomTab] = useState('problems'); // 'problems' | 'terminal'
   const [bottomOpen, setBottomOpen] = useState(true);
+  const [explorerWidth, setExplorerWidth] = useState(260);
+  const [agentWidth, setAgentWidth] = useState(350);
+  const [bottomHeight, setBottomHeight] = useState(230);
+  const resizeTargetRef = useRef(null);
   const [problemFilter, setProblemFilter] = useState('ALL');
   const [problemScope, setProblemScope] = useState('all'); // 'all' | 'file'
 
@@ -171,6 +175,43 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
   const terminalInputRef = useRef(null);
   const scanInFlight = useRef(false);
   const runInFlight = useRef(false);
+
+  // Resizable IDE panes. Dragging is constrained so the editor and AI panel
+  // remain usable at common laptop and desktop viewport sizes.
+  useEffect(() => {
+    const onPointerMove = (event) => {
+      const target = resizeTargetRef.current;
+      if (!target) return;
+      if (target === 'explorer') {
+        setExplorerWidth(Math.max(190, Math.min(420, event.clientX - 52)));
+      } else if (target === 'agent') {
+        setAgentWidth(Math.max(280, Math.min(480, window.innerWidth - event.clientX)));
+      } else if (target === 'bottom') {
+        const shell = document.querySelector('[data-ide-main]');
+        if (!shell) return;
+        const bounds = shell.getBoundingClientRect();
+        setBottomHeight(Math.max(120, Math.min(bounds.height - 230, bounds.bottom - event.clientY)));
+      }
+    };
+    const onPointerUp = () => {
+      resizeTargetRef.current = null;
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+    };
+  }, []);
+
+  const beginPaneResize = (target) => (event) => {
+    event.preventDefault();
+    resizeTargetRef.current = target;
+    document.body.style.cursor = target === 'bottom' ? 'row-resize' : 'col-resize';
+    document.body.style.userSelect = 'none';
+  };
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) || tabs[0],
@@ -657,8 +698,6 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
           bugs: data.bugs,
         });
       }
-      setBottomOpen(true);
-      setBottomTab('diff');
       const bugSummary =
         typeof data.bugs_before_count === 'number' && typeof data.bugs_after_count === 'number'
           ? `\nBug check (${activeTab.name}): ${data.bugs_before_count} → ${data.bugs_after_count} issue(s).`
@@ -865,12 +904,12 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
   const securityCount = allProblems.filter((b) => b.category === 'Security Vulnerability').length;
 
   return (
-    <div className="flex flex-col h-full w-full bg-[#0d1117] text-zinc-200 border-t border-zinc-800 overflow-hidden select-none">
+    <div className="flex flex-col h-full min-h-0 w-full bg-[#202124] text-[#e1e4e8] overflow-hidden select-none">
       {/* Top Compact IDE Toolbar */}
-      <header className="h-12 shrink-0 bg-[#161b22] border-b border-zinc-800 px-3 flex items-center gap-2 overflow-x-auto">
+      <header className="h-12 shrink-0 bg-[#292b2f] border-b border-[#3a3d42] px-3 flex items-center gap-2 overflow-x-hidden shadow-sm">
         <div className="flex items-center gap-2 pr-2 border-r border-zinc-800 shrink-0">
-          <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
-          <span className="text-xs font-bold tracking-wide text-zinc-100">RepoSense IDE</span>
+          <span className="w-2.5 h-2.5 rounded-full bg-[#7d9b8b] " />
+          <span className="text-[13px] font-bold tracking-wide text-zinc-100">RepoSense IDE</span>
         </div>
 
         <input
@@ -879,14 +918,14 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
           onChange={(e) => setRepoUrl(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && loadRepo()}
           placeholder="https://github.com/owner/repo"
-          className="flex-1 min-w-[200px] max-w-md px-3 py-1.5 rounded-md bg-[#0d1117] border border-zinc-700 text-xs font-mono text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-indigo-500 select-text"
+          className="flex-1 min-w-[200px] max-w-md px-3 py-1.5 rounded-md bg-[#191b1f] border border-zinc-700 text-[13px] font-mono text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-[#8294aa] select-text"
         />
 
         <button
           type="button"
           onClick={() => loadRepo()}
           disabled={loadingTree || !repoUrl.trim()}
-          className="px-3 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-xs font-semibold text-zinc-100 disabled:opacity-40 shrink-0"
+          className="px-3 py-1.5 rounded-md bg-[#34373c] hover:bg-[#41454b] border border-zinc-700 text-[13px] font-semibold text-zinc-100 disabled:opacity-65 shrink-0"
         >
           {loadingTree ? 'Loading…' : 'Open Repo'}
         </button>
@@ -895,7 +934,7 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
           type="button"
           onClick={cloneRepoToWorkspace}
           disabled={isCloningRepo || !repoUrl.trim()}
-          className="px-3 py-1.5 rounded-md bg-sky-600/20 hover:bg-sky-600/30 border border-sky-500/35 text-xs font-semibold text-sky-300 disabled:opacity-40 shrink-0"
+          className="px-3 py-1.5 rounded-md bg-[#383c42] hover:bg-[#454a51] border border-[#50565e] text-[13px] font-semibold text-[#f0f2f4] disabled:opacity-65 shrink-0"
           title="Shallow-clone repo into workspace for terminal commands, git, and tests"
         >
           {isCloningRepo ? 'Cloning…' : 'Clone to Terminal'}
@@ -905,18 +944,18 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
           type="button"
           onClick={scanRepoBugs}
           disabled={isScanningRepo || !repoUrl.trim()}
-          className="px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white disabled:opacity-40 shrink-0"
+          className="px-3 py-1.5 rounded-md bg-[#3b4047] hover:bg-[#4a5058] border border-[#555c65] text-[13px] font-semibold text-[#f4f5f6] disabled:opacity-65 shrink-0"
         >
           {isScanningRepo ? 'Scanning…' : 'Audit Repo'}
         </button>
 
-        <div className="h-5 w-px bg-zinc-800 mx-1 shrink-0" />
+        <div className="h-5 w-px bg-[#34373c] mx-1 shrink-0" />
 
         <button
           type="button"
           onClick={auditCurrentFile}
           disabled={isAuditingFile || !code.trim()}
-          className="px-3 py-1.5 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-xs font-semibold text-amber-300 disabled:opacity-40 shrink-0"
+          className="px-3 py-1.5 rounded-md bg-[#383c42] hover:bg-[#454a51] border border-[#50565e] text-[13px] font-semibold text-[#f0f2f4] disabled:opacity-65 shrink-0"
         >
           {isAuditingFile ? 'Auditing…' : 'Audit File'}
         </button>
@@ -925,7 +964,7 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
           type="button"
           onClick={() => syncFileToWorkspace()}
           disabled={!code}
-          className="px-2.5 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-xs font-semibold text-zinc-200 disabled:opacity-40 shrink-0"
+          className="px-2.5 py-1.5 rounded-md bg-[#34373c] hover:bg-[#41454b] border border-zinc-700 text-[13px] font-semibold text-zinc-200 disabled:opacity-65 shrink-0"
           title="Save active file to workspace (Ctrl+S)"
         >
           Save
@@ -935,7 +974,7 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
           <button
             type="button"
             onClick={deleteActiveWorkspaceFile}
-            className="px-2 py-1.5 rounded-md bg-zinc-800 hover:bg-red-500/20 border border-zinc-700 hover:border-red-500/30 text-xs font-semibold text-zinc-300 hover:text-red-300 shrink-0"
+            className="px-2 py-1.5 rounded-md bg-[#383c42] hover:bg-[#454a51] border border-[#50565e] text-[13px] font-semibold text-[#f0f2f4] shrink-0"
             title="Delete active file from workspace"
           >
             Delete
@@ -946,7 +985,7 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
           type="button"
           onClick={() => runCode()}
           disabled={isRunning || !code.trim()}
-          className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white disabled:opacity-40 shrink-0"
+          className="px-3 py-1.5 rounded-md bg-[#3b4047] hover:bg-[#4a5058] border border-[#555c65] text-[13px] font-semibold text-[#f4f5f6] disabled:opacity-65 shrink-0"
         >
           {isRunning ? 'Running…' : '▶ Run'}
         </button>
@@ -955,7 +994,7 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
           type="button"
           onClick={handleClear}
           disabled={!code && !runResult && !aiResult && !fileAuditResult}
-          className="px-2.5 py-1.5 rounded-md bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-xs font-semibold text-red-300 disabled:opacity-40 shrink-0"
+          className="px-2.5 py-1.5 rounded-md bg-[#383c42] hover:bg-[#454a51] border border-[#50565e] text-[13px] font-semibold text-[#f0f2f4] disabled:opacity-65 shrink-0"
           title="Clear active editor"
         >
           Clear
@@ -963,24 +1002,24 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
       </header>
 
       {/* Main 3-Pane IDE Body */}
-      <div className="flex-1 flex min-h-0 overflow-hidden">
+      <div data-ide-main className="flex-1 flex min-h-0 overflow-hidden">
         {/* LEFT SIDEBAR: REPOSITORY EXPLORER */}
-        <aside className="w-60 shrink-0 bg-[#11161d] border-r border-zinc-800 flex flex-col min-h-0">
-          <div className="px-3 py-2 border-b border-zinc-800 flex items-center justify-between gap-2">
-            <span className="text-[10px] font-bold uppercase tracking-widest text-zinc-400">
+        <aside style={{ width: `${explorerWidth}px` }} className="shrink-0 bg-[#292b2f] border-r border-[#3a3d42] flex flex-col min-h-0 overflow-hidden">
+          <div className="px-3 py-2.5 border-b border-[#3a3d42] flex items-center justify-between gap-2">
+            <span className="text-[13px] font-bold uppercase tracking-wider text-zinc-400">
               Explorer
             </span>
             <div className="flex items-center gap-1.5 min-w-0">
               <button
                 type="button"
                 onClick={createNewFile}
-                className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-[10px] font-semibold text-zinc-200 shrink-0"
+                className="px-1.5 py-0.5 rounded bg-[#34373c] hover:bg-[#41454b] border border-zinc-700 text-[13px] font-semibold text-zinc-200 shrink-0"
                 title="Create new workspace file"
               >
                 + File
               </button>
               {repoMeta && (
-                <span className="text-[10px] font-mono text-zinc-500 truncate max-w-[90px]" title={repoMeta.repo_name}>
+                <span className="text-[13px] font-mono text-zinc-500 truncate max-w-[90px]" title={repoMeta.repo_name}>
                   {repoMeta.repo}
                 </span>
               )}
@@ -993,7 +1032,7 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
               value={fileFilter}
               onChange={(e) => setFileFilter(e.target.value)}
               placeholder="Filter files…"
-              className="w-full px-2.5 py-1 rounded bg-[#0d1117] border border-zinc-800 text-[11px] text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-indigo-500 select-text"
+              className="w-full px-2.5 py-1 rounded bg-[#191b1f] border border-zinc-800 text-[13px] text-zinc-200 placeholder-[#a0a7b0] focus:outline-none focus:border-[#8294aa] select-text"
             />
             <div className="flex gap-1">
               <input
@@ -1002,13 +1041,13 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                 onChange={(e) => setWsSearchQuery(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && runWorkspaceSearch()}
                 placeholder="Search workspace text…"
-                className="flex-1 min-w-0 px-2 py-1 rounded bg-[#0d1117] border border-zinc-800 text-[11px] text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-sky-500 select-text"
+                className="flex-1 min-w-0 px-2 py-1 rounded bg-[#191b1f] border border-zinc-800 text-[13px] text-zinc-200 placeholder-[#a0a7b0] focus:outline-none focus:border-[#8294aa] select-text"
               />
               <button
                 type="button"
                 onClick={runWorkspaceSearch}
                 disabled={isSearchingWs}
-                className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-[10px] font-semibold text-zinc-300 shrink-0"
+                className="px-2 py-1 rounded bg-[#34373c] hover:bg-[#41454b] text-[13px] font-semibold text-zinc-300 shrink-0"
               >
                 {isSearchingWs ? '…' : 'Find'}
               </button>
@@ -1020,10 +1059,10 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                     key={`${m.path}:${m.line_number}:${idx}`}
                     type="button"
                     onClick={() => openRepoFile(m.path, m.line_number)}
-                    className="w-full text-left px-1.5 py-1 rounded hover:bg-zinc-800/80 text-[10px] font-mono"
+                    className="w-full text-left px-1.5 py-1 rounded hover:bg-[#34373c]/80 text-[13px] font-mono"
                     title={m.line}
                   >
-                    <span className="text-sky-300">{m.path}:{m.line_number}</span>
+                    <span className="text-[#c0ccd7]">{m.path}:{m.line_number}</span>
                     <span className="block text-zinc-500 truncate">{m.line}</span>
                   </button>
                 ))}
@@ -1033,13 +1072,13 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
 
           <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
             {explorerError && (
-              <div className="m-1 p-2 rounded bg-red-500/10 border border-red-500/30 text-[11px] text-red-300">
+              <div className="m-1 p-2 rounded bg-[#493b3d] border border-[#705457] text-[13px] text-[#d1b4b6]">
                 {explorerError}
               </div>
             )}
 
             {loadingFile && (
-              <div className="px-2 py-1 text-[11px] text-indigo-300 animate-pulse">
+              <div className="px-2 py-1 text-[13px] text-[#b5c0cc] animate-pulse">
                 Opening {loadingFile.split('/').pop()}…
               </div>
             )}
@@ -1058,28 +1097,30 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                 />
               ))
             ) : (
-              <div className="p-3 text-[11px] text-zinc-500 leading-relaxed">
+              <div className="p-3 text-[13px] text-zinc-500 leading-relaxed">
                 Paste a GitHub repository URL above and click <span className="text-zinc-300 font-semibold">Open Repo</span> to browse and edit its files here.
               </div>
             )}
           </div>
 
-          <div className="p-2 border-t border-zinc-800 flex items-center justify-between text-[11px]">
+          <div className="p-2 border-t border-zinc-800 flex items-center justify-between text-[13px]">
             <button
               type="button"
               onClick={() => setActiveTabId(SCRATCH_ID)}
-              className="text-indigo-400 hover:text-indigo-300 font-semibold"
+              className="text-[#aab9c8] hover:text-[#d0d8e0] font-semibold"
             >
               + Scratch Buffer
             </button>
-            <span className="text-zinc-600 font-mono">{repoFiles.length} files</span>
+            <span className="text-[#aeb5be] font-mono">{repoFiles.length} files</span>
           </div>
         </aside>
 
+        <div role="separator" aria-label="Resize file explorer" aria-orientation="vertical" onPointerDown={beginPaneResize('explorer')} className="w-1 shrink-0 cursor-col-resize bg-[#303338] hover:bg-[#71869a] active:bg-[#71869a]" />
+
         {/* CENTER PANE: CODE EDITOR + BOTTOM PANEL */}
-        <section className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden bg-[#0d1117]">
+        <section className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden bg-[#202124]">
           {/* Editor Tabs Bar */}
-          <div className="h-9 shrink-0 bg-[#161b22] border-b border-zinc-800 flex items-center justify-between pr-2 overflow-x-auto">
+          <div className="h-10 shrink-0 bg-[#292b2f] border-b border-[#3a3d42] flex items-center justify-between pr-2 overflow-x-auto">
             <div className="flex items-center h-full min-w-0">
               {tabs.map((tab) => {
                 const isActive = tab.id === activeTab?.id;
@@ -1088,16 +1129,16 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                   <div
                     key={tab.id}
                     onClick={() => setActiveTabId(tab.id)}
-                    className={`h-full px-3 flex items-center gap-2 border-r border-zinc-800 cursor-pointer text-xs font-mono shrink-0 ${
+                    className={`h-full px-3 flex items-center gap-2 border-r border-zinc-800 cursor-pointer text-[13px] font-mono shrink-0 ${
                       isActive
-                        ? 'bg-[#0d1117] text-zinc-100 border-t-2 border-t-indigo-400'
-                        : 'text-zinc-500 hover:text-zinc-300 hover:bg-zinc-800/40'
+                        ? 'bg-[#202124] text-[#f0f1f3] border-t-2 border-t-[#647f99]'
+                        : 'text-[#b7bdc5] hover:text-white hover:bg-[#383d44]/40'
                     }`}
                   >
                     <span className={`w-1.5 h-1.5 rounded-full ${getLangDot(tab.language)}`} />
                     <span className="truncate max-w-[160px]" title={tab.path}>{tab.name}</span>
                     {count > 0 && (
-                      <span className="text-[10px] font-bold text-red-400">{count}</span>
+                      <span className="text-[13px] font-bold text-[#c49b9e]">{count}</span>
                     )}
                     {tabs.length > 1 && (
                       <button
@@ -1119,7 +1160,7 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                 value={language === 'python' || language === 'javascript' ? language : 'python'}
                 onChange={(e) => updateActiveLanguage(e.target.value)}
                 disabled={activeTab?.fromRepo}
-                className="px-2 py-0.5 rounded bg-[#0d1117] border border-zinc-700 text-[11px] font-mono text-zinc-300 disabled:opacity-60 focus:outline-none"
+                className="px-2 py-0.5 rounded bg-[#191b1f] border border-zinc-700 text-[13px] font-mono text-zinc-300 disabled:opacity-60 focus:outline-none"
               >
                 <option value="python">python</option>
                 <option value="javascript">javascript</option>
@@ -1127,18 +1168,27 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
             </div>
           </div>
 
+          {/* Breadcrumbs */}
+          <div className="h-7 shrink-0 px-4 flex items-center gap-2 bg-[#202124] border-b border-[#34373b] text-[13px] text-[#a5a9b0] font-sans">
+            <span className="text-[#d0d3d8]">{repoMeta?.repo_name || 'RepoSense'}</span>
+            <span>›</span>
+            <span>{activeTab?.fromRepo ? activeTab.path : 'scratch'}</span>
+            <span>›</span>
+            <span className="text-[#d0d3d8]">{activeTab?.name}</span>
+          </div>
+
           {/* Code Area with Line Numbers */}
-          <div className="flex-1 flex min-h-0 overflow-hidden relative font-mono text-[13px] leading-[20px]">
+          <div className="flex-1 flex min-h-0 overflow-hidden relative font-mono text-[15px] leading-[23px] bg-[#202124]">
             <div
               ref={gutterRef}
-              className="w-12 shrink-0 bg-[#0d1117] border-r border-zinc-800/80 py-3 pr-2 text-right text-zinc-600 select-none overflow-hidden"
+              className="w-14 shrink-0 bg-[#202124] border-r border-[#34373b] py-3 pr-3 text-right text-[#a5a9b0] select-none overflow-hidden"
             >
               {linesArray.map((n) => (
                 <div
                   key={n}
                   className={
                     highlightLine === n
-                      ? 'text-amber-300 bg-amber-500/20 pr-1 -mr-2 font-bold'
+                      ? 'text-[#d1c39d] bg-[#514b3d] pr-1 -mr-2 font-bold'
                       : ''
                   }
                 >
@@ -1163,23 +1213,24 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                   ? 'Empty file.'
                   : 'Open a file from the repository explorer or paste Python / JavaScript code here…'
               }
-              className="flex-1 p-3 bg-[#0d1117] text-zinc-100 placeholder-zinc-600 focus:outline-none resize-none overflow-auto whitespace-pre select-text selection:bg-indigo-500/40"
+              className="flex-1 min-h-0 p-3 bg-[#202124] text-[#e0e2e5] placeholder-[#858a92] focus:outline-none resize-none overflow-auto whitespace-pre select-text selection:bg-[#264f78] caret-[#aeafad]"
             />
           </div>
 
-          {/* Bottom Panel: Problems / Terminal / Diff */}
-          <div className={`${bottomOpen ? 'h-56' : 'h-8'} shrink-0 border-t border-zinc-800 bg-[#11161d] flex flex-col transition-all`}>
-            <div className="h-8 shrink-0 px-3 bg-[#161b22] border-b border-zinc-800 flex items-center justify-between text-[11px]">
+          {/* Bottom Panel: Problems / Terminal */}
+          <div style={{ height: bottomOpen ? `${bottomHeight}px` : '32px' }} className="shrink-0 border-t border-[#3a3d42] bg-[#202124] flex flex-col min-h-0">
+            {bottomOpen && <div role="separator" aria-label="Resize bottom panel" aria-orientation="horizontal" onPointerDown={beginPaneResize('bottom')} className="h-1 shrink-0 cursor-row-resize bg-[#303338] hover:bg-[#71869a] active:bg-[#71869a]" />}
+            <div className="h-8 shrink-0 px-3 bg-[#292b2f] border-b border-[#3a3d42] flex items-center justify-between text-[13px]">
               <div className="flex items-center gap-4">
                 <button
                   type="button"
                   onClick={() => { setBottomOpen(true); setBottomTab('problems'); }}
                   className={`h-8 border-b-2 font-semibold flex items-center gap-1.5 ${
-                    bottomTab === 'problems' && bottomOpen ? 'border-indigo-400 text-zinc-100' : 'border-transparent text-zinc-500 hover:text-zinc-300'
+                    bottomTab === 'problems' && bottomOpen ? 'border-[#737b85] text-zinc-100' : 'border-transparent text-[#b7bdc5] hover:text-white'
                   }`}
                 >
                   <span>Problems</span>
-                  <span className={`px-1.5 rounded-full text-[10px] ${allProblems.length > 0 ? 'bg-red-500/20 text-red-300' : 'bg-zinc-800 text-zinc-400'}`}>
+                  <span className={`px-1.5 rounded-full text-[13px] ${allProblems.length > 0 ? 'bg-[#493b3d] text-[#d1b4b6]' : 'bg-[#454b53] text-[#f0f2f4]'}`}>
                     {allProblems.length}
                   </span>
                 </button>
@@ -1187,20 +1238,10 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                   type="button"
                   onClick={() => { setBottomOpen(true); setBottomTab('terminal'); }}
                   className={`h-8 border-b-2 font-semibold ${
-                    bottomTab === 'terminal' && bottomOpen ? 'border-emerald-400 text-zinc-100' : 'border-transparent text-zinc-500 hover:text-zinc-300'
+                    bottomTab === 'terminal' && bottomOpen ? 'border-[#737b85] text-zinc-100' : 'border-transparent text-[#b7bdc5] hover:text-white'
                   }`}
                 >
                   Terminal
-                </button>
-                <button
-                  type="button"
-                  onClick={() => { setBottomOpen(true); setBottomTab('diff'); }}
-                  className={`h-8 border-b-2 font-semibold flex items-center gap-1.5 ${
-                    bottomTab === 'diff' && bottomOpen ? 'border-blue-400 text-zinc-100' : 'border-transparent text-zinc-500 hover:text-zinc-300'
-                  }`}
-                >
-                  <span>Diff</span>
-                  {aiResult?.diff && <span className="w-1.5 h-1.5 rounded-full bg-blue-400" />}
                 </button>
               </div>
               <button
@@ -1213,10 +1254,10 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
             </div>
 
             {bottomOpen && (
-              <div className="flex-1 overflow-y-auto p-2.5 select-text">
+              <div className="flex-1 min-h-0 overflow-y-auto p-2.5 select-text">
                 {bottomTab === 'problems' && (
                   <div className="space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-zinc-800/80 text-[11px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-zinc-800/80 text-[13px]">
                       <div className="flex flex-wrap gap-1">
                         {[
                           { id: 'ALL', label: `All (${allProblems.length})` },
@@ -1230,7 +1271,7 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                             type="button"
                             onClick={() => setProblemFilter(f.id)}
                             className={`px-2 py-0.5 rounded font-semibold ${
-                              problemFilter === f.id ? 'bg-indigo-500/25 text-indigo-200' : 'text-zinc-500 hover:text-zinc-300 hover:bg-zinc-800'
+                              problemFilter === f.id ? 'bg-[#454b53] text-[#ffffff]' : 'text-[#b7bdc5] hover:text-white hover:bg-[#383d44]'
                             }`}
                           >
                             {f.label}
@@ -1241,14 +1282,14 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                         <button
                           type="button"
                           onClick={() => setProblemScope('all')}
-                          className={`px-2 py-0.5 rounded ${problemScope === 'all' ? 'bg-zinc-700 text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'}`}
+                          className={`px-2 py-0.5 rounded ${problemScope === 'all' ? 'bg-zinc-700 text-zinc-100' : 'text-[#b7bdc5] hover:text-white'}`}
                         >
                           All Files
                         </button>
                         <button
                           type="button"
                           onClick={() => setProblemScope('file')}
-                          className={`px-2 py-0.5 rounded ${problemScope === 'file' ? 'bg-zinc-700 text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'}`}
+                          className={`px-2 py-0.5 rounded ${problemScope === 'file' ? 'bg-zinc-700 text-zinc-100' : 'text-[#b7bdc5] hover:text-white'}`}
                         >
                           Current File
                         </button>
@@ -1256,7 +1297,7 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                     </div>
 
                     {filteredProblems.length === 0 ? (
-                      <p className="text-xs text-zinc-500 py-4 text-center">
+                      <p className="text-[13px] text-zinc-500 py-4 text-center">
                         {allProblems.length === 0
                           ? 'No problems detected yet. Run "Audit File" or "Audit Repo" to scan for syntax, logic, and security bugs.'
                           : 'No problems match the current filter.'}
@@ -1265,7 +1306,7 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                       filteredProblems.map((bug, idx) => (
                         <div
                           key={bug.id || `${bug.file}-${bug.line_number}-${idx}`}
-                          className="p-2 rounded-lg bg-[#0d1117] border border-zinc-800 hover:border-zinc-700 text-xs space-y-1.5"
+                          className="p-2 rounded-lg bg-[#191b1f] border border-zinc-800 hover:border-zinc-700 text-[13px] space-y-1.5"
                         >
                           <div className="flex items-start justify-between gap-2">
                             <button
@@ -1274,41 +1315,41 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                               className="text-left min-w-0 flex-1"
                             >
                               <div className="flex flex-wrap items-center gap-1.5">
-                                <span className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${
+                                <span className={`px-1.5 py-0.2 rounded text-[13px] font-bold ${
                                   bug.category === 'Syntax Error'
-                                    ? 'bg-rose-500/20 text-rose-300'
+                                    ? 'bg-[#493b3d] text-[#c5aeb0]'
                                     : bug.category === 'Logic Bug'
-                                      ? 'bg-purple-500/20 text-purple-300'
+                                      ? 'bg-[#45414d] text-[#c4bdcf]'
                                       : bug.category === 'Security Vulnerability'
-                                        ? 'bg-red-500/20 text-red-300'
-                                        : 'bg-amber-500/20 text-amber-300'
+                                        ? 'bg-[#493b3d] text-[#d1b4b6]'
+                                        : 'bg-[#514b3d] text-[#d1c39d]'
                                 }`}>
                                   {bug.category}
                                 </span>
-                                <span className={`text-[10px] font-bold ${
-                                  bug.severity === 'HIGH' ? 'text-red-400' : bug.severity === 'MEDIUM' ? 'text-amber-400' : 'text-sky-400'
+                                <span className={`text-[13px] font-bold ${
+                                  bug.severity === 'HIGH' ? 'text-[#c49b9e]' : bug.severity === 'MEDIUM' ? 'text-[#c4b58f]' : 'text-[#aebdca]'
                                 }`}>
                                   {bug.severity}
                                 </span>
                                 <span className="font-semibold text-zinc-100">{bug.title}</span>
-                                <span className="font-mono text-[10px] text-zinc-500">
+                                <span className="font-mono text-[13px] text-zinc-500">
                                   {bug.file}:{bug.line_number}
                                 </span>
                               </div>
-                              <p className="text-[11px] text-zinc-400 mt-0.5">{bug.description}</p>
+                              <p className="text-[13px] text-zinc-400 mt-0.5">{bug.description}</p>
                             </button>
                             {bug.suggested_fix && (
                               <button
                                 type="button"
                                 onClick={() => handleApplyBugFix(bug)}
-                                className="px-2 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/30 text-emerald-300 text-[10px] font-bold shrink-0"
+                                className="px-2 py-1 rounded bg-[#496456]/20 hover:bg-[#526d5d]/40 border border-[#607568] text-[#b6c9bd] text-[13px] font-bold shrink-0"
                               >
                                 Apply Fix
                               </button>
                             )}
                           </div>
                           {bug.buggy_code && (
-                            <pre className="p-1.5 rounded bg-red-950/30 border border-red-900/40 text-red-300 font-mono text-[11px] overflow-x-auto whitespace-pre-wrap">
+                            <pre className="p-1.5 rounded bg-red-950/30 border border-red-900/40 text-[#d1b4b6] font-mono text-[13px] overflow-x-auto whitespace-pre-wrap">
                               {bug.buggy_code}
                             </pre>
                           )}
@@ -1320,10 +1361,10 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
 
                 {bottomTab === 'terminal' && (
                   <div
-                    className="h-full flex flex-col font-mono text-xs"
+                    className="h-full flex flex-col font-mono text-[13px]"
                     onClick={() => terminalInputRef.current?.focus()}
                   >
-                    <div className="flex items-center justify-between gap-2 pb-1.5 mb-1.5 border-b border-zinc-800/80 text-[10px] text-zinc-500 shrink-0">
+                    <div className="flex items-center justify-between gap-2 pb-1.5 mb-1.5 border-b border-zinc-800/80 text-[13px] text-zinc-500 shrink-0">
                       <span className="truncate" title={terminalCwd}>
                         cwd: {terminalCwd || 'workspace (auto-created on command)'}
                       </span>
@@ -1334,7 +1375,7 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                             e.stopPropagation();
                             syncFileToWorkspace();
                           }}
-                          className="text-indigo-400 hover:text-indigo-300 font-semibold"
+                          className="text-[#aab9c8] hover:text-[#d0d8e0] font-semibold"
                         >
                           Sync Active File
                         </button>
@@ -1353,18 +1394,18 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
 
                     <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
                       {terminalHistory.length === 0 && (
-                        <p className="text-zinc-500 text-[11px]">
+                        <p className="text-zinc-500 text-[13px]">
                           Interactive shell ready. Try <span className="text-zinc-300">ls</span>, <span className="text-zinc-300">python --version</span>, <span className="text-zinc-300">node -v</span>, <span className="text-zinc-300">python {activeFilePath}</span>, or any shell command.
                         </p>
                       )}
                       {terminalHistory.map((entry) => (
                         <div key={entry.id} className="space-y-1">
                           <div className="flex items-center justify-between gap-2">
-                            <div className="text-sky-300 break-all">
-                              <span className="text-emerald-400 font-bold mr-1.5">$</span>
+                            <div className="text-[#c0ccd7] break-all">
+                              <span className="text-[#a8bdb0] font-bold mr-1.5">$</span>
                               {entry.command}
                             </div>
-                            <span className={`text-[10px] shrink-0 ${entry.exit_code === 0 ? 'text-zinc-500' : 'text-red-400'}`}>
+                            <span className={`text-[13px] shrink-0 ${entry.exit_code === 0 ? 'text-zinc-500' : 'text-[#c49b9e]'}`}>
                               exit {entry.exit_code} · {entry.duration_ms}ms
                             </span>
                           </div>
@@ -1372,18 +1413,18 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                             <pre className="text-zinc-200 whitespace-pre-wrap break-words leading-relaxed pl-3 border-l border-zinc-800">{entry.stdout}</pre>
                           )}
                           {entry.stderr && (
-                            <pre className="text-red-300 whitespace-pre-wrap break-words leading-relaxed pl-3 border-l border-red-800/70">{entry.stderr}</pre>
+                            <pre className="text-[#d1b4b6] whitespace-pre-wrap break-words leading-relaxed pl-3 border-l border-red-800/70">{entry.stderr}</pre>
                           )}
                         </div>
                       ))}
                       {isRunningCmd && (
-                        <div className="text-amber-300 text-[11px] animate-pulse">Running command…</div>
+                        <div className="text-[#d1c39d] text-[13px] animate-pulse">Running command…</div>
                       )}
                       <div ref={terminalEndRef} />
                     </div>
 
                     <div className="flex items-center gap-2 pt-2 mt-1.5 border-t border-zinc-800/80 shrink-0">
-                      <span className="text-emerald-400 font-bold">$</span>
+                      <span className="text-[#a8bdb0] font-bold">$</span>
                       <input
                         ref={terminalInputRef}
                         type="text"
@@ -1392,13 +1433,13 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                         onKeyDown={handleTerminalKeyDown}
                         disabled={isRunningCmd}
                         placeholder="Enter any command (↑/↓ history, 'clear' to reset)…"
-                        className="flex-1 min-w-0 bg-transparent text-zinc-100 placeholder-zinc-600 focus:outline-none text-xs font-mono"
+                        className="flex-1 min-w-0 bg-transparent text-zinc-100 placeholder-[#a0a7b0] focus:outline-none text-[13px] font-mono"
                       />
                       <button
                         type="button"
                         onClick={() => execTerminalCommand(terminalInput)}
                         disabled={isRunningCmd || !terminalInput.trim()}
-                        className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-[10px] font-semibold text-zinc-200 disabled:opacity-40"
+                        className="px-2 py-0.5 rounded bg-[#34373c] hover:bg-[#41454b] text-[13px] font-semibold text-zinc-200 disabled:opacity-65"
                       >
                         Run
                       </button>
@@ -1406,63 +1447,22 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                   </div>
                 )}
 
-                {bottomTab === 'diff' && (
-                  <div className="font-mono text-xs space-y-2">
-                    {!aiResult ? (
-                      <p className="text-zinc-500 py-4 text-center">Run any AI edit action from the right panel to preview unified diffs here.</p>
-                    ) : (
-                      <>
-                        <div className="flex items-center justify-between pb-1 border-b border-zinc-800">
-                          <span className="text-zinc-300 font-sans text-xs">{aiResult.explanation}</span>
-                          {aiResult.modified_code && (
-                            <button
-                              type="button"
-                              onClick={() => applyModifiedCode(aiResult.modified_code)}
-                              className="px-3 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-sans font-semibold shrink-0 ml-2"
-                            >
-                              Apply Changes
-                            </button>
-                          )}
-                        </div>
-                        {aiResult.diff ? (
-                          <pre className="leading-relaxed whitespace-pre-wrap">
-                            {aiResult.diff.split('\n').map((line, i) => (
-                              <div
-                                key={i}
-                                className={
-                                  line.startsWith('+')
-                                    ? 'text-emerald-300 bg-emerald-950/40 px-1'
-                                    : line.startsWith('-')
-                                      ? 'text-red-300 bg-red-950/40 px-1'
-                                      : line.startsWith('@@')
-                                        ? 'text-sky-400 font-bold'
-                                        : 'text-zinc-400'
-                                }
-                              >
-                                {line}
-                              </div>
-                            ))}
-                          </pre>
-                        ) : (
-                          <p className="text-zinc-500">No diff generated.</p>
-                        )}
-                      </>
-                    )}
-                  </div>
-                )}
+
               </div>
             )}
           </div>
         </section>
 
-        {/* RIGHT SIDEBAR: AI AGENT PANEL (MINI ANTIGRAVITY) */}
-        <aside className="w-80 shrink-0 bg-[#11161d] border-l border-zinc-800 flex flex-col min-h-0">
+        <div role="separator" aria-label="Resize AI Agent panel" aria-orientation="vertical" onPointerDown={beginPaneResize('agent')} className="w-1 shrink-0 cursor-col-resize bg-[#303338] hover:bg-[#71869a] active:bg-[#71869a]" />
+
+        {/* RIGHT SIDEBAR: AI AGENT PANEL */}
+        <aside style={{ width: `${agentWidth}px` }} className="shrink-0 bg-[#292b2f] border-l border-[#3a3d42] flex flex-col min-h-0 overflow-hidden">
           <div className="px-3 py-2 border-b border-zinc-800 flex items-center justify-between">
-            <span className="text-[10px] font-bold uppercase tracking-widest text-indigo-300 flex items-center gap-1.5">
-              <span className="w-1.5 h-1.5 rounded-full bg-indigo-400" />
+            <span className="text-[13px] font-bold uppercase tracking-wider text-[#b5c0cc] flex items-center gap-1.5">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#8a929d]" />
               AI Agent
             </span>
-            <span className="text-[10px] font-mono text-zinc-500 truncate max-w-[150px]">
+            <span className="text-[13px] font-mono text-zinc-500 truncate max-w-[150px]">
               {activeTab?.name} · {lineCount}L
             </span>
           </div>
@@ -1473,7 +1473,7 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
               type="button"
               onClick={auditCurrentFile}
               disabled={isAuditingFile || !code.trim()}
-              className="py-1 px-2 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-[10px] font-bold disabled:opacity-40"
+              className="py-1 px-2 rounded bg-[#34373c] hover:bg-[#41454b] text-[#d0d3d8] border border-[#4a4e55] text-[13px] font-semibold disabled:opacity-65 transition-colors"
             >
               Audit Logic
             </button>
@@ -1481,7 +1481,7 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
               type="button"
               onClick={() => handleAIAction('fix', 'Fix syntax and logical bugs')}
               disabled={isModifying || !code.trim()}
-              className="py-1 px-2 rounded bg-red-500/15 hover:bg-red-500/25 text-red-300 border border-red-500/30 text-[10px] font-bold disabled:opacity-40"
+              className="py-1 px-2 rounded bg-[#34373c] hover:bg-[#41454b] text-[#d0d3d8] border border-[#4a4e55] text-[13px] font-semibold disabled:opacity-65 transition-colors"
             >
               Fix Bugs
             </button>
@@ -1489,7 +1489,7 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
               type="button"
               onClick={explainCode}
               disabled={isModifying || !code.trim()}
-              className="py-1 px-2 rounded bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 text-[10px] font-bold disabled:opacity-40"
+              className="py-1 px-2 rounded bg-[#34373c] hover:bg-[#41454b] text-[#d0d3d8] border border-[#4a4e55] text-[13px] font-semibold disabled:opacity-65 transition-colors"
             >
               Explain
             </button>
@@ -1497,7 +1497,7 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
               type="button"
               onClick={() => handleAIAction('refactor', 'Refactor cleanly and improve readability')}
               disabled={isModifying || !code.trim()}
-              className="py-1 px-2 rounded bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 border border-blue-500/30 text-[10px] font-bold disabled:opacity-40"
+              className="py-1 px-2 rounded bg-[#34373c] hover:bg-[#41454b] text-[#d0d3d8] border border-[#4a4e55] text-[13px] font-semibold disabled:opacity-65 transition-colors"
             >
               Refactor
             </button>
@@ -1505,7 +1505,7 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
               type="button"
               onClick={() => handleAIAction('optimize', 'Optimize time and space complexity')}
               disabled={isModifying || !code.trim()}
-              className="py-1 px-2 rounded bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 text-[10px] font-bold disabled:opacity-40"
+              className="py-1 px-2 rounded bg-[#34373c] hover:bg-[#41454b] text-[#d0d3d8] border border-[#4a4e55] text-[13px] font-semibold disabled:opacity-65 transition-colors"
             >
               Optimize
             </button>
@@ -1513,22 +1513,22 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
               type="button"
               onClick={() => handleAIAction('custom', 'Generate unit tests covering edge cases')}
               disabled={isModifying || !code.trim()}
-              className="py-1 px-2 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 text-[10px] font-bold disabled:opacity-40"
+              className="py-1 px-2 rounded bg-[#34373c] hover:bg-[#41454b] text-[#d0d3d8] border border-[#4a4e55] text-[13px] font-semibold disabled:opacity-65 transition-colors"
             >
               Unit Tests
             </button>
           </div>
 
           {/* Agent Conversation Feed */}
-          <div className="flex-1 overflow-y-auto p-3 space-y-3 select-text text-xs">
+          <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 select-text text-[13px]">
             {agentMessages.length === 0 ? (
               <div className="text-zinc-500 leading-relaxed space-y-2 pt-2">
                 <p className="text-zinc-300 font-semibold">Ready to inspect code.</p>
                 <p>Open any file from a GitHub repo or write code in the editor, then:</p>
-                <ul className="list-disc list-inside space-y-1 text-[11px]">
-                  <li><span className="text-amber-300">Audit Logic</span> — syntax, logical &amp; AI review</li>
-                  <li><span className="text-indigo-300">Audit Repo</span> — scan the entire repository</li>
-                  <li><span className="text-emerald-300">▶ Run</span> — execute Python / JS live</li>
+                <ul className="list-disc list-inside space-y-1 text-[13px]">
+                  <li><span className="text-[#e1e4e8]">Audit Logic</span> — syntax, logical &amp; AI review</li>
+                  <li><span className="text-[#e1e4e8]">Audit Repo</span> — scan the entire repository</li>
+                  <li><span className="text-[#e1e4e8]">▶ Run</span> — execute Python / JS live</li>
                 </ul>
               </div>
             ) : (
@@ -1537,18 +1537,18 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                   key={msg.id}
                   className={`p-2.5 rounded-xl border leading-relaxed ${
                     msg.role === 'user'
-                      ? 'bg-indigo-600/20 border-indigo-500/30 text-indigo-100 ml-4'
-                      : 'bg-[#0d1117] border-zinc-800 text-zinc-300'
+                      ? 'bg-[#343a42] border-[#555d67] text-[#f0f2f4] ml-4'
+                      : 'bg-[#191b1f] border-zinc-800 text-zinc-300'
                   }`}
                 >
                   <div className="whitespace-pre-wrap break-words">{msg.text}</div>
                   {msg.complexity && (
-                    <div className="mt-2 px-2 py-1 rounded bg-purple-500/15 border border-purple-500/30 font-mono text-[10px] text-purple-300">
+                    <div className="mt-2 px-2 py-1 rounded bg-[#45414d] border border-[#625b70] font-mono text-[13px] text-[#c4bdcf]">
                       {msg.complexity}
                     </div>
                   )}
                   {msg.logicSteps && msg.logicSteps.length > 0 && (
-                    <ol className="mt-2 space-y-1 text-[11px] text-zinc-400 list-decimal list-inside">
+                    <ol className="mt-2 space-y-1 text-[13px] text-zinc-400 list-decimal list-inside">
                       {msg.logicSteps.map((s, i) => <li key={i}>{s}</li>)}
                     </ol>
                   )}
@@ -1556,7 +1556,7 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                     <button
                       type="button"
                       onClick={() => applyModifiedCode(msg.modifiedCode)}
-                      className="mt-2 w-full py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold"
+                      className="mt-2 w-full py-1 rounded bg-[#3b4047] hover:bg-[#4a5058] border border-[#555c65] text-[#f4f5f6] text-[13px] font-semibold"
                     >
                       Apply Changes to Editor
                     </button>
@@ -1568,9 +1568,9 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                           key={b.id}
                           type="button"
                           onClick={() => handleJumpToProblem(b)}
-                          className="w-full text-left p-1.5 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-[10px]"
+                          className="w-full text-left p-1.5 rounded bg-zinc-900 hover:bg-[#34373c] border border-zinc-800 text-[13px]"
                         >
-                          <span className="font-bold text-amber-300">L{b.line_number}</span>{' '}
+                          <span className="font-bold text-[#d1c39d]">L{b.line_number}</span>{' '}
                           <span className="text-zinc-200">{b.title}</span>
                           <span className="block text-zinc-500">{b.category} · {b.severity}</span>
                         </button>
@@ -1581,12 +1581,12 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
               ))
             )}
             {(isModifying || isAuditingFile || isScanningRepo) && (
-              <div className="text-[11px] text-indigo-300 animate-pulse px-1">Analyzing code…</div>
+              <div className="text-[13px] text-[#b5c0cc] animate-pulse px-1">Analyzing code…</div>
             )}
           </div>
 
           {/* Prompt Composer */}
-          <div className="p-2.5 border-t border-zinc-800 bg-[#161b22]">
+          <div className="p-2.5 border-t border-[#3a3d42] bg-[#292b2f]">
             <div className="flex gap-1.5">
               <input
                 type="text"
@@ -1599,13 +1599,13 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
                   }
                 }}
                 placeholder="Ask AI to edit or fix…"
-                className="flex-1 min-w-0 px-2.5 py-2 rounded-lg bg-[#0d1117] border border-zinc-700 text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-indigo-500 select-text"
+                className="flex-1 min-w-0 px-2.5 py-2 rounded-lg bg-[#191b1f] border border-zinc-700 text-[13px] text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-[#8294aa] select-text"
               />
               <button
                 type="button"
                 onClick={() => handleAIAction('custom', prompt)}
                 disabled={isModifying || !prompt.trim() || !code.trim()}
-                className="px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold disabled:opacity-40"
+                className="px-3 py-2 rounded-lg bg-[#3b4047] hover:bg-[#4a5058] border border-[#555c65] text-[#f4f5f6] text-[13px] font-bold disabled:opacity-65"
               >
                 Send
               </button>
@@ -1615,16 +1615,17 @@ export default function AICodeAgent({ initialCode = '', initialLanguage = 'pytho
       </div>
 
       {/* Bottom Status Bar */}
-      <footer className="h-6 shrink-0 bg-[#161b22] border-t border-zinc-800 px-3 flex items-center justify-between text-[10px] font-mono text-zinc-400">
+      <footer className="h-6 shrink-0 bg-[#30343a] border-t border-[#454b53] px-3 flex items-center justify-between text-[13px] font-mono text-[#f1f3f5]">
         <div className="flex items-center gap-3">
           {repoMeta && <span>git:{repoMeta.default_branch}</span>}
-          <span className="text-rose-300">Syntax: {syntaxCount}</span>
-          <span className="text-purple-300">Logic: {logicCount}</span>
-          <span className="text-red-300">Security: {securityCount}</span>
+          <span>⚠ {allProblems.length} Problems</span>
+          <span>Syntax: {syntaxCount}</span>
+          <span>Logic: {logicCount}</span>
+          <span>Security: {securityCount}</span>
         </div>
         <div className="flex items-center gap-3">
-          {syncStatus && <span className="text-emerald-400">{syncStatus}</span>}
-          {lastEngine && <span className="text-zinc-500">engine: {lastEngine}</span>}
+          {syncStatus && <span>{syncStatus}</span>}
+          {lastEngine && <span>engine: {lastEngine}</span>}
           <span>{language}</span>
           <span>Ln {lineCount}</span>
         </div>
